@@ -1,0 +1,23 @@
+# macOS
+.DS_Store
+*.swp
+
+# Swift Package Manager & build outputs
+.build/
+.swiftpm/
+build/
+DerivedData/
+
+# Xcode user-specific state
+*.xcodeproj/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcuserdata/
+*.xcworkspace/xcuserdata/
+*.xcuserstate
+*.moved-aside
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Python
+__pycache__/
+*.pyc

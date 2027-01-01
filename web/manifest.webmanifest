@@ -1,0 +1,40 @@
+{
+  "id": "./",
+  "name": "Book Reader",
+  "short_name": "Book Reader",
+  "description": "Offline PDF book reader for iPhone, iPad, and Mac with read-aloud, adjustable speed, zoom, bookmarks, themes, and auto-extracted chapters.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "orientation": "any",
+  "background_color": "#fbfbfc",
+  "theme_color": "#fbfbfc",
+  "categories": ["books", "education", "utilities"],
+  "icons": [
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-1024.png",
+      "sizes": "1024x1024",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+{
+    "configurations": [
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:book_reader}",
+            "name": "Debug BookReader",
+            "target": "BookReader",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug BookReader"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:book_reader}",
+            "name": "Release BookReader",
+            "target": "BookReader",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release BookReader"
+        }
+    ]
+}

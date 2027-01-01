@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="Book Reader" />
+  <meta id="themeColorMeta" name="theme-color" content="#fbfbfc" />
+  <title>Book Reader</title>
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png" />
+  <link rel="icon" type="image/png" href="./icons/icon-192.png" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Library Sidebar -->
+    <aside id="sidebar" class="sidebar" aria-label="Library">
+      <div class="sidebar-header">
+        <div class="sidebar-title-row">
+          <h1>Library</h1>
+          <button id="closeSidebarBtn" class="icon-btn mobile-only" title="Close Library" aria-label="Close Library">✕</button>
+        </div>
+        <div class="sidebar-actions">
+          <label class="primary-btn upload-label" for="pdfFileInput">
+            <span>＋ Upload PDF</span>
+          </label>
+          <input id="pdfFileInput" type="file" accept="application/pdf,.pdf" multiple hidden />
+        </div>
+        <input id="librarySearchInput" class="search-input" type="search" placeholder="Filter books…" />
+      </div>
+
+      <div id="bookList" class="book-list"></div>
+
+      <div class="sidebar-footer">
+        <div id="offlineStatusBadge" class="offline-status-badge" aria-live="polite">
+          Checking offline status…
+        </div>
+        <button id="installGuideBtn" class="ghost-btn full-width">
+          📲 Add to iPhone / iPad Home Screen
+        </button>
+      </div>
+    </aside>
+
+    <div id="sidebarBackdrop" class="sidebar-backdrop hidden"></div>
+
+    <!-- Main Reader Area -->
+    <main class="reader-main">
+      <!-- Top Toolbar -->
+      <header class="toolbar">
+        <div class="toolbar-left">
+          <button id="toggleSidebarBtn" class="icon-btn" title="Toggle Library" aria-label="Toggle Library">☰</button>
+          <div id="bookTitleHeader" class="book-title-header">Book Reader</div>
+        </div>
+
+        <div id="readerToolbarControls" class="toolbar-right hidden">
+          <!-- Zoom Controls -->
+          <div class="pill-group zoom-pill-group">
+            <button id="zoomOutBtn" class="icon-btn compact desktop-zoom-step" title="Zoom Out" aria-label="Zoom Out">−</button>
+            <button id="zoomPillBtn" class="pill-btn" title="Zoom Options">Fit</button>
+            <button id="zoomInBtn" class="icon-btn compact desktop-zoom-step" title="Zoom In" aria-label="Zoom In">＋</button>
+          </div>
+
+          <!-- Page Indicator / Jump -->
+          <button id="pagePillBtn" class="pill-btn" title="Jump to Page">1 / 1</button>
+
+          <!-- Bookmark Toggle -->
+          <button id="bookmarkToggleBtn" class="icon-btn" title="Bookmark Current Page" aria-label="Bookmark Page">☆</button>
+
+          <!-- Bookmarks & Contents -->
+          <button id="contentsBtn" class="icon-btn" title="Bookmarks & Table of Contents" aria-label="Contents">📑</button>
+
+          <!-- Theme Picker -->
+          <button id="themeBtn" class="icon-btn" title="Reading Theme" aria-label="Reading Theme">☀️</button>
+        </div>
+      </header>
+
+      <!-- Pick Start Point Banner -->
+      <div id="pickStartBanner" class="pick-banner hidden">
+        <span>👆 Tap any sentence on the PDF page to start reading aloud from there.</span>
+        <button id="cancelPickStartBtn" class="small-btn">Cancel</button>
+      </div>
+
+      <!-- Empty State -->
+      <section id="emptyState" class="empty-state">
+        <div class="empty-card">
+          <img src="./icons/icon-192.png" alt="Book Reader icon" class="empty-icon" />
+          <h2>Book Reader for iPhone &amp; iPad</h2>
+          <p>Upload any PDF from your iPhone, iPad, or Mac to read offline with Light, Sepia, or Dark themes, smooth pinch-to-zoom, auto-extracted chapters, and read-aloud at any speed.</p>
+          <label class="primary-btn large upload-label" for="pdfFileInput">
+            <span>＋ Upload PDF Files</span>
+          </label>
+          <p class="hint">Your uploaded PDFs, bookmarks, and reading progress stay stored privately on your device. Add to your Home Screen in Safari for a standalone offline app that never expires.</p>
+        </div>
+      </section>
+
+      <!-- PDF Scroll Viewport -->
+      <section id="pdfViewport" class="pdf-viewport hidden" tabindex="0">
+        <div id="pdfPagesContainer" class="pdf-pages-container"></div>
+      </section>
+
+      <!-- Bottom Read-Aloud Control Bar -->
+      <footer id="speechBar" class="speech-bar hidden">
+        <div id="captionStrip" class="caption-strip hidden">
+          <span id="captionWave" class="caption-wave">🔊</span>
+          <div id="captionText" class="caption-text"></div>
+          <span id="captionMeta" class="caption-meta"></span>
+        </div>
+
+        <div class="speech-controls-row">
+          <div class="playback-group">
+            <button id="prevSentenceBtn" class="icon-btn" title="Previous Sentence" disabled>⏮</button>
+            <button id="playPauseBtn" class="play-btn" title="Read Aloud / Pause" aria-label="Play or Pause">▶</button>
+            <button id="nextSentenceBtn" class="icon-btn" title="Next Sentence" disabled>⏭</button>
+            <button id="stopSpeechBtn" class="icon-btn hidden" title="Stop Reading Aloud">⏹</button>
+          </div>
+
+          <button id="startFromBtn" class="pill-btn accent-soft" title="Choose where to start reading">
+            📍 Start From
+          </button>
+
+          <div class="pill-group">
+            <button id="speedDownBtn" class="icon-btn compact" title="Slower">−</button>
+            <button id="speedPillBtn" class="pill-btn accent-soft" title="Reading Speed">1.0x</button>
+            <button id="speedUpBtn" class="icon-btn compact" title="Faster">＋</button>
+          </div>
+
+          <button id="voiceBtn" class="pill-btn voice-pill" title="Choose Reading Voice">
+            🗣️ <span id="voiceBtnLabel">Voice</span>
+          </button>
+        </div>
+      </footer>
+    </main>
+  </div>
+
+  <!-- Modal / Popover Sheet Backdrop -->
+  <div id="sheetBackdrop" class="sheet-backdrop hidden"></div>
+
+  <!-- Zoom Sheet -->
+  <div id="zoomSheet" class="sheet hidden" role="dialog" aria-label="Zoom">
+    <div class="sheet-header">
+      <h3>Zoom</h3>
+      <span id="zoomSheetValue" class="accent-label">100%</span>
+      <button class="icon-btn close-sheet">✕</button>
+    </div>
+    <div class="sheet-body">
+      <input id="zoomSlider" type="range" min="0.25" max="4.0" step="0.05" value="1.0" class="range-slider" />
+      <div class="range-labels"><span>25%</span><span>100%</span><span>200%</span><span>400%</span></div>
+      <div id="zoomPresets" class="preset-grid"></div>
+    </div>
+  </div>
+
+  <!-- Page Jump Sheet -->
+  <div id="pageSheet" class="sheet hidden" role="dialog" aria-label="Go to Page">
+    <div class="sheet-header">
+      <h3>Go to Page</h3>
+      <button class="icon-btn close-sheet">✕</button>
+    </div>
+    <div class="sheet-body">
+      <div class="inline-row">
+        <input id="pageJumpInput" type="number" min="1" class="text-input" />
+        <button id="pageJumpGoBtn" class="primary-btn">Go</button>
+      </div>
+      <input id="pageSlider" type="range" min="1" max="1" value="1" class="range-slider" />
+    </div>
+  </div>
+
+  <!-- Theme Sheet -->
+  <div id="themeSheet" class="sheet hidden" role="dialog" aria-label="Reading Theme">
+    <div class="sheet-header">
+      <h3>Reading Theme</h3>
+      <button class="icon-btn close-sheet">✕</button>
+    </div>
+    <div class="sheet-body">
+      <div class="theme-swatches">
+        <button class="theme-swatch" data-theme-choice="light">
+          <div class="swatch-preview swatch-light">Aa</div>
+          <span>Light</span>
+        </button>
+        <button class="theme-swatch" data-theme-choice="sepia">
+          <div class="swatch-preview swatch-sepia">Aa</div>
+          <span>Sepia</span>
+        </button>
+        <button class="theme-swatch" data-theme-choice="dark">
+          <div class="swatch-preview swatch-dark">Aa</div>
+          <span>Dark</span>
+        </button>
+      </div>
+      <label id="darkInvertRow" class="toggle-row hidden">
+        <span>Dark PDF Pages (invert white paper)</span>
+        <input id="darkInvertCheckbox" type="checkbox" checked />
+      </label>
+    </div>
+  </div>
+
+  <!-- Speed Sheet -->
+  <div id="speedSheet" class="sheet hidden" role="dialog" aria-label="Reading Speed">
+    <div class="sheet-header">
+      <h3>Reading Speed</h3>
+      <span id="speedSheetValue" class="accent-label">1.0x</span>
+      <button class="icon-btn close-sheet">✕</button>
+    </div>
+    <div class="sheet-body">
+      <input id="speedSlider" type="range" min="0.5" max="2.5" step="0.05" value="1.0" class="range-slider" />
+      <div class="range-labels"><span>0.5x</span><span>1.0x</span><span>1.75x</span><span>2.5x</span></div>
+      <div id="speedPresets" class="preset-grid"></div>
+    </div>
+  </div>
+
+  <!-- Start From Sheet -->
+  <div id="startFromSheet" class="sheet tall hidden" role="dialog" aria-label="Start Reading From">
+    <div class="sheet-header">
+      <h3>Start Reading From</h3>
+      <button class="icon-btn close-sheet">✕</button>
+    </div>
+    <div class="sheet-body scrollable-sheet-body">
+      <div class="start-actions">
+        <button id="pickOnPdfBtn" class="primary-btn full-width">👆 Tap a Sentence Directly on the PDF</button>
+        <button id="readFromTopPageBtn" class="ghost-btn full-width">⬆️ Start from Top of Current Page</button>
+      </div>
+      <div class="section-caption">Or choose any sentence on this page:</div>
+      <div id="sentencePickerList" class="sentence-picker-list"></div>
+    </div>
+  </div>
+
+  <!-- Voice Picker Sheet -->
+  <div id="voiceSheet" class="sheet tall hidden" role="dialog" aria-label="Reading Voice">
+    <div class="sheet-header">
+      <h3>Reading Voice</h3>
+      <button id="refreshVoicesBtn" class="icon-btn" title="Refresh Voices">↻</button>
+      <button class="icon-btn close-sheet">✕</button>
+    </div>
+    <div class="sheet-body scrollable-sheet-body">
+      <div class="inline-toggles">
+        <label><input id="allLanguagesToggle" type="checkbox" /> All Languages</label>
+        <label><input id="noveltyVoicesToggle" type="checkbox" /> Novelty</label>
+      </div>
+      <input id="voiceSearchInput" class="search-input" type="search" placeholder="Search voices…" />
+      <div id="voiceList" class="voice-list"></div>
+      <div class="voice-tip">
+        <strong>✨ Want more lifelike human voices on iPhone &amp; iPad?</strong><br />
+        Open <strong>Settings → Accessibility → Spoken Content (or Read &amp; Speak) → Voices</strong> and download Apple's free <strong>Premium / Enhanced / Siri</strong> neural voices (like <em>Ava (Premium)</em>, <em>Zoe (Premium)</em>, or <em>Siri</em>), then tap ↻ Refresh.
+      </div>
+    </div>
+  </div>
+
+  <!-- Bookmarks & Table of Contents Sheet -->
+  <div id="contentsSheet" class="sheet tall hidden" role="dialog" aria-label="Bookmarks & Contents">
+    <div class="sheet-header">
+      <div class="segmented-control">
+        <button id="tabContentsBtn" class="seg-btn active">Contents</button>
+        <button id="tabBookmarksBtn" class="seg-btn">Bookmarks</button>
+      </div>
+      <button class="icon-btn close-sheet">✕</button>
+    </div>
+    <div class="sheet-body scrollable-sheet-body">
+      <div id="contentsPanel">
+        <div id="outlineStatusBar" class="outline-status-bar"></div>
+        <input id="outlineSearchInput" class="search-input hidden" type="search" placeholder="Filter sections…" />
+        <div id="outlineList" class="outline-list"></div>
+      </div>
+      <div id="bookmarksPanel" class="hidden">
+        <div class="inline-row">
+          <input id="bookmarkNoteInput" class="text-input" type="text" placeholder="Note for current page (optional)" />
+          <button id="addBookmarkBtn" class="primary-btn">Save</button>
+        </div>
+        <div id="bookmarksList" class="outline-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Install on iPhone / iPad Guide Sheet -->
+  <div id="installSheet" class="sheet hidden" role="dialog" aria-label="Install on iPhone or iPad">
+    <div class="sheet-header">
+      <h3 id="installSheetTitle">Install on iPhone &amp; iPad</h3>
+      <button class="icon-btn close-sheet">✕</button>
+    </div>
+    <div class="sheet-body">
+      <div id="installStatusBanner" class="install-status-banner"></div>
+      <ol id="installStepsList" class="install-steps">
+        <li>Open this URL in <strong>Safari</strong> on your iPhone or iPad.</li>
+        <li>Tap the <strong>Share</strong> button (square with an up arrow — in the <strong>bottom bar on iPhone</strong> or the <strong>top bar on iPad</strong>).</li>
+        <li>Scroll down and tap <strong>Add to Home Screen</strong>, then tap <strong>Add</strong>.</li>
+        <li>Launch <strong>Book Reader</strong> from your Home Screen for a fullscreen, standalone app with your PDFs &amp; progress stored privately on your device (never expires, no Xcode needed).</li>
+      </ol>
+      <div id="installOfflineNote" class="voice-tip hidden"></div>
+    </div>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
