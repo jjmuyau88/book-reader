@@ -401,6 +401,7 @@ public struct ReaderWorkspaceView: View {
         }
         speechController.loadDocument(
             loaded,
+            bookTitle: liveBook.title,
             initialPageIndex: restoredPage,
             initialSentenceIndex: liveBook.lastSentenceIndex
         )

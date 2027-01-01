@@ -1,6 +1,9 @@
 import AVFoundation
 import Foundation
 import PDFKit
+#if os(iOS)
+import MediaPlayer
+#endif
 
 public enum SpeechPlaybackState: Equatable, Sendable {
     case stopped
@@ -167,10 +170,14 @@ public final class SpeechController: NSObject, ObservableObject {
     private let previewSynthesizer = AVSpeechSynthesizer()
     private let userDefaults: UserDefaults
     private var document: PDFDocument?
+    private var currentBookTitle: String = "Book Reader"
     private var pageSentenceCache: [Int: [SpeechSentence]] = [:]
     private var generation: UInt64 = 0
     private var activeUtteranceGeneration: UInt64 = 0
     private var utteranceGenerations: [ObjectIdentifier: UInt64] = [:]
+    #if os(iOS)
+    private var wasPlayingBeforeInterruption = false
+    #endif
 
     private enum Keys {
         static let rateMultiplier = "BookReader.speechRateMultiplier"
@@ -191,6 +198,10 @@ public final class SpeechController: NSObject, ObservableObject {
         synthesizer.delegate = self
         previewSynthesizer.delegate = self
         reloadVoices()
+        #if os(iOS)
+        configureRemoteCommands()
+        observeAudioInterruptions()
+        #endif
     }
 
     public var isPlaying: Bool {
@@ -276,9 +287,19 @@ public final class SpeechController: NSObject, ObservableObject {
         play(fromPage: clampedPage, startingSentenceIndex: targetSentenceIndex)
     }
 
-    public func loadDocument(_ document: PDFDocument?, initialPageIndex: Int = 0, initialSentenceIndex: Int = 0) {
+    public func loadDocument(
+        _ document: PDFDocument?,
+        bookTitle: String? = nil,
+        initialPageIndex: Int = 0,
+        initialSentenceIndex: Int = 0
+    ) {
         stop()
         self.document = document
+        if let bookTitle, !bookTitle.isEmpty {
+            self.currentBookTitle = bookTitle
+        } else {
+            self.currentBookTitle = "Book Reader"
+        }
         self.pageSentenceCache.removeAll()
         self.statusMessage = nil
         self.currentPageIndex = max(0, initialPageIndex)
@@ -326,6 +347,7 @@ public final class SpeechController: NSObject, ObservableObject {
             cancelActiveUtterance()
             playbackState = .paused
         }
+        updateNowPlayingInfo()
     }
 
     public func resume() {
@@ -333,6 +355,7 @@ public final class SpeechController: NSObject, ObservableObject {
         configureAudioSessionIfNeeded()
         if synthesizer.isPaused, synthesizer.continueSpeaking() {
             playbackState = .playing
+            updateNowPlayingInfo()
         } else {
             speakSentence(atPage: currentPageIndex, sentenceIndex: currentSentenceIndexInPage)
         }
@@ -345,6 +368,7 @@ public final class SpeechController: NSObject, ObservableObject {
         currentSentence = nil
         currentWordRangeInSentence = nil
         currentWordRangeInPage = nil
+        updateNowPlayingInfo()
     }
 
     public func nextSentence() {
@@ -475,6 +499,7 @@ public final class SpeechController: NSObject, ObservableObject {
 
         utteranceGenerations[ObjectIdentifier(utterance)] = activeUtteranceGeneration
         synthesizer.speak(utterance)
+        updateNowPlayingInfo()
     }
 
     private func cancelActiveUtterance() {
@@ -490,13 +515,111 @@ public final class SpeechController: NSObject, ObservableObject {
         #if os(iOS)
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+            // Avoid .duckOthers/.mixWithOthers so iOS registers Book Reader as the Lock Screen Now Playing app.
+            try session.setCategory(.playback, mode: .spokenAudio, options: [])
             try session.setActive(true)
         } catch {
             statusMessage = "Audio session warning: \(error.localizedDescription)"
         }
         #endif
     }
+
+    private func updateNowPlayingInfo() {
+        #if os(iOS)
+        let center = MPNowPlayingInfoCenter.default()
+        if playbackState == .stopped {
+            center.nowPlayingInfo = nil
+            return
+        }
+        let pageCount = document?.pageCount ?? 0
+        let pageText = pageCount > 0 ? "Page \(currentPageIndex + 1) of \(pageCount)" : "Page \(currentPageIndex + 1)"
+        center.nowPlayingInfo = [
+            MPMediaItemPropertyTitle: currentBookTitle,
+            MPMediaItemPropertyArtist: "\(pageText) · Book Reader",
+            MPNowPlayingInfoPropertyPlaybackRate: playbackState == .playing ? rateMultiplier : 0.0
+        ]
+        #endif
+    }
+
+    #if os(iOS)
+    private func configureRemoteCommands() {
+        let commandCenter = MPRemoteCommandCenter.shared()
+        commandCenter.playCommand.isEnabled = true
+        commandCenter.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.playbackState == .paused {
+                    self.resume()
+                } else if self.playbackState == .stopped {
+                    self.play(fromPage: self.currentPageIndex, startingSentenceIndex: self.currentSentenceIndexInPage)
+                }
+            }
+            return .success
+        }
+        commandCenter.pauseCommand.isEnabled = true
+        commandCenter.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.pause()
+            }
+            return .success
+        }
+        commandCenter.togglePlayPauseCommand.isEnabled = true
+        commandCenter.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.togglePlayPause(currentPageIndex: self.currentPageIndex)
+            }
+            return .success
+        }
+        commandCenter.nextTrackCommand.isEnabled = true
+        commandCenter.nextTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.nextSentence()
+            }
+            return .success
+        }
+        commandCenter.previousTrackCommand.isEnabled = true
+        commandCenter.previousTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.previousSentence()
+            }
+            return .success
+        }
+    }
+
+    private func observeAudioInterruptions() {
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] notification in
+            guard let info = notification.userInfo,
+                  let typeValue = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: typeValue) else {
+                return
+            }
+            let optionsValue = info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                switch type {
+                case .began:
+                    self.wasPlayingBeforeInterruption = (self.playbackState == .playing)
+                    if self.wasPlayingBeforeInterruption {
+                        self.pause()
+                    }
+                case .ended:
+                    if self.wasPlayingBeforeInterruption, options.contains(.shouldResume) {
+                        self.resume()
+                    }
+                    self.wasPlayingBeforeInterruption = false
+                @unknown default:
+                    break
+                }
+            }
+        }
+    }
+    #endif
 
     private func handleWillSpeak(range: NSRange, utteranceID: ObjectIdentifier) {
         guard utteranceGenerations[utteranceID] == activeUtteranceGeneration,

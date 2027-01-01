@@ -127,6 +127,12 @@ const state = {
   currentWordCharIndex: -1,
   currentWordLength: 0,
   speechGeneration: 0,
+  queuedUtterances: new Set(),
+  queueNextPage: 0,
+  queueNextSentence: 0,
+  queueFinishedBook: false,
+  queueFilling: false,
+  queueRefillRequested: false,
   isPickingStartPoint: false
 };
 
@@ -211,6 +217,8 @@ const els = {
   voiceSearchInput: document.getElementById("voiceSearchInput"),
   voiceCountStatus: document.getElementById("voiceCountStatus"),
   voiceList: document.getElementById("voiceList"),
+  voiceTipDetails: document.getElementById("voiceTipDetails"),
+  voiceTipSummary: document.getElementById("voiceTipSummary"),
   voiceTipBox: document.getElementById("voiceTipBox"),
 
   contentsSheet: document.getElementById("contentsSheet"),
@@ -1690,18 +1698,323 @@ async function findNextSpeakable(startPage, startSentenceIdx) {
   return null;
 }
 
-function playFrom(pageIndex, sentenceIndex = 0) {
-  if (!state.pdfDoc || !("speechSynthesis" in window)) return;
-  stopVoicePreview();
+const SPEECH_QUEUE_LOOKAHEAD = 18;
 
-  // Fast synchronous path so iPad Safari preserves the user-gesture audio unlock.
-  const cached = state.pageSentenceCache.get(pageIndex);
-  if (cached && sentenceIndex >= 0 && sentenceIndex < cached.length) {
-    speakTarget(pageIndex, sentenceIndex, cached);
+// ============================================================
+// Background / Lock-Screen Audio Keep-Alive & Media Session
+// ============================================================
+
+let bgKeepAliveAudio = null;
+let bgKeepAliveUrl = null;
+let bgAudioManagedTransition = false;
+let mediaSessionInitialized = false;
+
+function createSilentWavUrl(durationSeconds = 2, sampleRate = 8000) {
+  const numSamples = sampleRate * durationSeconds;
+  const dataBytes = numSamples * 2; // 16-bit mono PCM
+  const buffer = new ArrayBuffer(44 + dataBytes);
+  const view = new DataView(buffer);
+  const writeStr = (offset, str) => {
+    for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+  };
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + dataBytes, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, "data");
+  view.setUint32(40, dataBytes, true);
+  return URL.createObjectURL(new Blob([buffer], { type: "audio/wav" }));
+}
+
+function ensureBackgroundAudioElement() {
+  if (bgKeepAliveAudio) return bgKeepAliveAudio;
+  bgKeepAliveUrl = createSilentWavUrl(2, 8000);
+  const audio = document.createElement("audio");
+  audio.src = bgKeepAliveUrl;
+  audio.loop = true;
+  audio.preload = "auto";
+  audio.muted = false;
+  audio.volume = 1.0;
+  audio.setAttribute("playsinline", "");
+  audio.setAttribute("webkit-playsinline", "");
+
+  audio.addEventListener("pause", () => {
+    if (!bgAudioManagedTransition && state.playbackState === "playing") {
+      pauseSpeech();
+    }
+  });
+  audio.addEventListener("play", () => {
+    if (!bgAudioManagedTransition && state.playbackState === "paused") {
+      resumeSpeech();
+    }
+  });
+
+  bgKeepAliveAudio = audio;
+  return audio;
+}
+
+function configureWebAudioSession() {
+  try {
+    if ("audioSession" in navigator && navigator.audioSession) {
+      navigator.audioSession.type = "playback";
+    }
+  } catch { /* unsupported browser */ }
+}
+
+function startBackgroundAudio() {
+  configureWebAudioSession();
+  setupMediaSessionHandlers();
+  try {
+    const audio = ensureBackgroundAudioElement();
+    bgAudioManagedTransition = true;
+    const p = audio.play();
+    if (p && typeof p.then === "function") {
+      p.then(
+        () => { bgAudioManagedTransition = false; },
+        () => { bgAudioManagedTransition = false; }
+      );
+    } else {
+      bgAudioManagedTransition = false;
+    }
+  } catch {
+    bgAudioManagedTransition = false;
+  }
+}
+
+function stopBackgroundAudio() {
+  if (!bgKeepAliveAudio) return;
+  bgAudioManagedTransition = true;
+  try {
+    bgKeepAliveAudio.pause();
+  } catch { /* ignore */ }
+  setTimeout(() => { bgAudioManagedTransition = false; }, 0);
+}
+
+function setupMediaSessionHandlers() {
+  if (mediaSessionInitialized || !("mediaSession" in navigator)) return;
+  mediaSessionInitialized = true;
+  const handlers = [
+    ["play", () => {
+      if (state.playbackState === "paused") {
+        resumeSpeech();
+      } else if (state.playbackState === "stopped" && state.pdfDoc) {
+        const book = getSelectedBook();
+        const startIdx = book && book.lastPageIndex === state.currentPageIndex ? (book.lastSentenceIndex || 0) : 0;
+        playFrom(state.currentPageIndex, startIdx);
+      }
+    }],
+    ["pause", () => pauseSpeech()],
+    ["stop", () => stopSpeech()],
+    ["previoustrack", () => previousSentence()],
+    ["nexttrack", () => nextSentence()],
+    ["seekbackward", () => previousSentence()],
+    ["seekforward", () => nextSentence()]
+  ];
+  for (const [action, fn] of handlers) {
+    try {
+      navigator.mediaSession.setActionHandler(action, fn);
+    } catch { /* action unsupported in this browser */ }
+  }
+}
+
+function getActiveChapterTitle(pageIndex) {
+  let title = "";
+  for (const item of state.outlineItems) {
+    if (item.pageIndex <= pageIndex) title = item.title;
+  }
+  return title;
+}
+
+function updateMediaSession() {
+  if (!("mediaSession" in navigator)) return;
+  try {
+    if (state.playbackState === "stopped") {
+      navigator.mediaSession.playbackState = "none";
+      return;
+    }
+    navigator.mediaSession.playbackState = state.playbackState === "playing" ? "playing" : "paused";
+    const book = getSelectedBook();
+    if (!book || typeof MediaMetadata !== "function") return;
+    const chapter = getActiveChapterTitle(state.currentSentencePage);
+    const pageLabel = `Page ${state.currentSentencePage + 1} of ${state.pageCount}`;
+    const artist = chapter ? `${pageLabel} · ${chapter}` : pageLabel;
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: book.title || "Book Reader",
+      artist,
+      album: "Book Reader",
+      artwork: [
+        { src: new URL("./icons/icon-192.png", window.location.href).href, sizes: "192x192", type: "image/png" },
+        { src: new URL("./icons/icon-512.png", window.location.href).href, sizes: "512x512", type: "image/png" }
+      ]
+    });
+  } catch { /* ignore mediaSession errors */ }
+}
+
+function applyActiveSentence(pageIndex, sentenceIndex, pageSentences) {
+  const sentence = pageSentences[sentenceIndex];
+  if (!sentence) return;
+
+  const pageChanged = state.currentPageIndex !== pageIndex;
+  state.currentSentence = sentence;
+  state.currentSentencePage = pageIndex;
+  state.currentSentenceIndex = sentenceIndex;
+  state.currentWordCharIndex = -1;
+  state.currentWordLength = 0;
+
+  const book = getSelectedBook();
+  if (book) {
+    book.lastPageIndex = pageIndex;
+    book.lastSentenceIndex = sentenceIndex;
+    persistBookProgress(book);
+  }
+
+  updateMediaSession();
+
+  if (!document.hidden) {
+    if (pageChanged) {
+      scrollToPage(pageIndex, true);
+    }
+    drawActiveSentenceHighlight();
+    scrollSentenceIntoView(sentence);
+    updateSpeechUI(pageSentences.length);
+  }
+}
+
+function syncVisualsToCurrentSentence() {
+  if (!state.currentSentence) {
+    updateSpeechUI();
+    return;
+  }
+  if (state.currentPageIndex !== state.currentSentencePage) {
+    scrollToPage(state.currentSentencePage, false);
+  }
+  drawActiveSentenceHighlight();
+  scrollSentenceIntoView(state.currentSentence);
+  updateSpeechUI();
+}
+
+function enqueueSentenceUtterance(gen, pageIndex, sentenceIndex, pageSentences) {
+  const sentence = pageSentences[sentenceIndex];
+  if (!sentence || !sentence.text || !sentence.text.trim()) return false;
+
+  const utterance = new SpeechSynthesisUtterance(sentence.text);
+  const voiceObj = getSelectedVoiceObject();
+  if (voiceObj) utterance.voice = voiceObj;
+  utterance.rate = state.rate;
+
+  // Hold strong reference so Safari GC does not drop queued utterances before callbacks fire.
+  state.queuedUtterances.add(utterance);
+
+  utterance.onstart = () => {
+    if (gen !== state.speechGeneration || state.playbackState !== "playing") return;
+    applyActiveSentence(pageIndex, sentenceIndex, pageSentences);
+    topUpSpeechQueue(gen);
+  };
+
+  utterance.onboundary = (event) => {
+    if (gen !== state.speechGeneration || state.playbackState !== "playing") return;
+    if (event.name === "word" || typeof event.charIndex === "number") {
+      state.currentWordCharIndex = event.charIndex;
+      state.currentWordLength = event.charLength || inferWordLength(sentence.text, event.charIndex);
+      if (!document.hidden) {
+        renderCaptionText();
+      }
+    }
+  };
+
+  utterance.onend = () => {
+    state.queuedUtterances.delete(utterance);
+    if (gen !== state.speechGeneration || state.playbackState !== "playing") return;
+    if (state.queuedUtterances.size === 0) {
+      if (state.queueFinishedBook) {
+        stopSpeech();
+      } else {
+        topUpSpeechQueue(gen);
+      }
+    }
+  };
+
+  utterance.onerror = (err) => {
+    state.queuedUtterances.delete(utterance);
+    if (gen !== state.speechGeneration) return;
+    if (err?.error === "canceled" || err?.error === "interrupted") return;
+    if (state.queuedUtterances.size === 0 && state.playbackState === "playing") {
+      stopSpeech();
+    }
+  };
+
+  window.speechSynthesis.speak(utterance);
+  return true;
+}
+
+async function topUpSpeechQueue(gen) {
+  if (gen !== state.speechGeneration || state.playbackState !== "playing") return;
+  if (state.queueFinishedBook) return;
+  if (state.queueFilling) {
+    state.queueRefillRequested = true;
     return;
   }
 
-  // Prime iPad Safari SpeechSynthesis synchronously before awaiting PDF text extraction.
+  state.queueFilling = true;
+  try {
+    while (
+      gen === state.speechGeneration &&
+      state.playbackState === "playing" &&
+      !state.queueFinishedBook &&
+      state.queuedUtterances.size < SPEECH_QUEUE_LOOKAHEAD
+    ) {
+      const target = await findNextSpeakable(state.queueNextPage, state.queueNextSentence);
+      if (gen !== state.speechGeneration || state.playbackState !== "playing") return;
+      if (!target) {
+        state.queueFinishedBook = true;
+        break;
+      }
+      state.queueNextPage = target.pageIndex;
+      state.queueNextSentence = target.sentenceIndex + 1;
+      enqueueSentenceUtterance(gen, target.pageIndex, target.sentenceIndex, target.sentences);
+    }
+
+    // Prefetch the next uncached page so page boundaries remain instant when screen is locked.
+    const prefetchPage = state.queueNextPage + 1;
+    if (
+      gen === state.speechGeneration &&
+      state.playbackState === "playing" &&
+      prefetchPage < state.pageCount &&
+      !state.pageSentenceCache.has(prefetchPage)
+    ) {
+      getSentencesForPage(prefetchPage).catch(() => {});
+    }
+  } finally {
+    state.queueFilling = false;
+    if (state.queueRefillRequested) {
+      state.queueRefillRequested = false;
+      if (gen === state.speechGeneration && state.playbackState === "playing") {
+        topUpSpeechQueue(gen);
+      }
+    }
+  }
+}
+
+function playFrom(pageIndex, sentenceIndex = 0) {
+  if (!state.pdfDoc || !("speechSynthesis" in window)) return;
+  stopVoicePreview();
+  startBackgroundAudio();
+
+  // Fast synchronous path so iPhone/iPad Safari preserves the user-gesture audio unlock.
+  const cached = state.pageSentenceCache.get(pageIndex);
+  if (cached && sentenceIndex >= 0 && sentenceIndex < cached.length) {
+    startSpeechQueue(pageIndex, sentenceIndex, cached);
+    return;
+  }
+
+  // Prime iPhone/iPad Safari SpeechSynthesis synchronously before awaiting PDF text extraction.
   try {
     const primer = new SpeechSynthesisUtterance(" ");
     primer.volume = 0;
@@ -1714,85 +2027,44 @@ function playFrom(pageIndex, sentenceIndex = 0) {
       alert("No selectable text found from this page onward.");
       return;
     }
-    speakTarget(target.pageIndex, target.sentenceIndex, target.sentences);
+    startSpeechQueue(target.pageIndex, target.sentenceIndex, target.sentences);
   });
 }
 
-function speakTarget(pageIndex, sentenceIndex, pageSentences) {
+function startSpeechQueue(pageIndex, sentenceIndex, initialPageSentences) {
   state.speechGeneration += 1;
   const gen = state.speechGeneration;
 
-  window.speechSynthesis.cancel();
+  state.queuedUtterances.clear();
+  state.queueFilling = false;
+  state.queueRefillRequested = false;
+  state.queueFinishedBook = false;
 
-  const sentence = pageSentences[sentenceIndex];
-  if (!sentence) {
+  if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+    window.speechSynthesis.cancel();
+  }
+
+  const firstSentence = initialPageSentences[sentenceIndex];
+  if (!firstSentence) {
     stopSpeech();
     return;
   }
 
-  const pageChanged = state.currentPageIndex !== pageIndex;
   state.playbackState = "playing";
-  state.currentSentence = sentence;
-  state.currentSentencePage = pageIndex;
-  state.currentSentenceIndex = sentenceIndex;
-  state.currentWordCharIndex = -1;
-  state.currentWordLength = 0;
   acquireWakeLock();
+  startBackgroundAudio();
+  applyActiveSentence(pageIndex, sentenceIndex, initialPageSentences);
 
-  if (pageChanged) {
-    scrollToPage(pageIndex, true);
+  // Synchronously enqueue cached sentences on this page so AVSpeechSynthesizer has a deep buffer immediately.
+  let idx = sentenceIndex;
+  while (idx < initialPageSentences.length && state.queuedUtterances.size < SPEECH_QUEUE_LOOKAHEAD) {
+    enqueueSentenceUtterance(gen, pageIndex, idx, initialPageSentences);
+    idx += 1;
   }
-  drawActiveSentenceHighlight();
-  scrollSentenceIntoView(sentence);
-  updateSpeechUI(pageSentences.length);
+  state.queueNextPage = idx < initialPageSentences.length ? pageIndex : pageIndex + 1;
+  state.queueNextSentence = idx < initialPageSentences.length ? idx : 0;
 
-  const book = getSelectedBook();
-  if (book) {
-    book.lastPageIndex = pageIndex;
-    book.lastSentenceIndex = sentenceIndex;
-    persistBookProgress(book);
-  }
-
-  const utterance = new SpeechSynthesisUtterance(sentence.text);
-  const voiceObj = getSelectedVoiceObject();
-  if (voiceObj) utterance.voice = voiceObj;
-  utterance.rate = state.rate;
-
-  utterance.onboundary = (event) => {
-    if (gen !== state.speechGeneration) return;
-    if (event.name === "word" || typeof event.charIndex === "number") {
-      state.currentWordCharIndex = event.charIndex;
-      state.currentWordLength = event.charLength || inferWordLength(sentence.text, event.charIndex);
-      renderCaptionText();
-    }
-  };
-
-  utterance.onend = () => {
-    if (gen !== state.speechGeneration || state.playbackState !== "playing") return;
-    const pauseMs = sentence.isParagraphEnd ? 210 : 50;
-    setTimeout(async () => {
-      if (gen !== state.speechGeneration || state.playbackState !== "playing") return;
-      if (sentenceIndex + 1 < pageSentences.length) {
-        speakTarget(pageIndex, sentenceIndex + 1, pageSentences);
-      } else {
-        const next = await findNextSpeakable(pageIndex + 1, 0);
-        if (gen !== state.speechGeneration || state.playbackState !== "playing") return;
-        if (next) {
-          speakTarget(next.pageIndex, next.sentenceIndex, next.sentences);
-        } else {
-          stopSpeech();
-        }
-      }
-    }, pauseMs);
-  };
-
-  utterance.onerror = (err) => {
-    if (gen !== state.speechGeneration) return;
-    if (err?.error === "canceled" || err?.error === "interrupted") return;
-    stopSpeech();
-  };
-
-  window.speechSynthesis.speak(utterance);
+  topUpSpeechQueue(gen);
 }
 
 function inferWordLength(text, startIdx) {
@@ -1804,9 +2076,16 @@ function inferWordLength(text, startIdx) {
 function pauseSpeech() {
   if (state.playbackState !== "playing") return;
   state.speechGeneration += 1;
-  window.speechSynthesis.cancel();
+  state.queuedUtterances.clear();
+  state.queueFilling = false;
+  state.queueRefillRequested = false;
+  if ("speechSynthesis" in window) {
+    window.speechSynthesis.cancel();
+  }
   state.playbackState = "paused";
   releaseWakeLock();
+  stopBackgroundAudio();
+  updateMediaSession();
   updateSpeechUI();
 }
 
@@ -1817,6 +2096,10 @@ function resumeSpeech() {
 
 function stopSpeech() {
   state.speechGeneration += 1;
+  state.queuedUtterances.clear();
+  state.queueFilling = false;
+  state.queueRefillRequested = false;
+  state.queueFinishedBook = false;
   if ("speechSynthesis" in window) {
     window.speechSynthesis.cancel();
   }
@@ -1825,33 +2108,37 @@ function stopSpeech() {
   state.currentWordCharIndex = -1;
   state.currentWordLength = 0;
   releaseWakeLock();
+  stopBackgroundAudio();
+  updateMediaSession();
   clearAllHighlights();
   updateSpeechUI();
 }
 
 async function nextSentence() {
   if (!state.pdfDoc) return;
+  startBackgroundAudio();
   const pageSentences = await getSentencesForPage(state.currentSentencePage);
   if (state.currentSentenceIndex + 1 < pageSentences.length) {
-    speakTarget(state.currentSentencePage, state.currentSentenceIndex + 1, pageSentences);
+    startSpeechQueue(state.currentSentencePage, state.currentSentenceIndex + 1, pageSentences);
   } else {
     const next = await findNextSpeakable(state.currentSentencePage + 1, 0);
-    if (next) speakTarget(next.pageIndex, next.sentenceIndex, next.sentences);
+    if (next) startSpeechQueue(next.pageIndex, next.sentenceIndex, next.sentences);
     else stopSpeech();
   }
 }
 
 async function previousSentence() {
   if (!state.pdfDoc) return;
+  startBackgroundAudio();
   if (state.currentSentenceIndex > 0) {
     const pageSentences = await getSentencesForPage(state.currentSentencePage);
-    speakTarget(state.currentSentencePage, state.currentSentenceIndex - 1, pageSentences);
+    startSpeechQueue(state.currentSentencePage, state.currentSentenceIndex - 1, pageSentences);
     return;
   }
   for (let p = state.currentSentencePage - 1; p >= 0; p--) {
     const s = await getSentencesForPage(p);
     if (s.length > 0) {
-      speakTarget(p, s.length - 1, s);
+      startSpeechQueue(p, s.length - 1, s);
       return;
     }
   }
@@ -2313,9 +2600,16 @@ els.speedSlider.addEventListener("input", (e) => setRate(parseFloat(e.target.val
 
 els.voiceBtn.addEventListener("click", () => {
   updateVoiceTipUI();
+  if (els.voiceTipDetails) {
+    els.voiceTipDetails.open = false;
+  }
   loadVoices();
   renderVoiceList();
   openSheet(els.voiceSheet);
+  requestAnimationFrame(() => {
+    const activeRow = els.voiceList.querySelector(".list-item-row.active");
+    if (activeRow) activeRow.scrollIntoView({ block: "nearest" });
+  });
 });
 els.refreshVoicesBtn.addEventListener("click", () => {
   if (els.voiceCountStatus) {
@@ -2368,6 +2662,11 @@ function releaseWakeLock() {
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && state.playbackState === "playing") {
     acquireWakeLock();
+    syncVisualsToCurrentSentence();
+    // If iOS suspended speechSynthesis while locked, automatically resume from our saved sentence.
+    if ("speechSynthesis" in window && !window.speechSynthesis.speaking && !window.speechSynthesis.pending && state.currentSentence) {
+      playFrom(state.currentSentencePage, state.currentSentenceIndex);
+    }
   }
 });
 
@@ -2481,9 +2780,15 @@ function updateVoiceTipUI() {
   if (!els.voiceTipBox) return;
   const device = detectAppleDevice();
 
+  if (els.voiceTipSummary) {
+    els.voiceTipSummary.textContent =
+      device === "iPhone" || device === "iPad"
+        ? `✨ How to download more voices on ${device}`
+        : "✨ How to download more voices";
+  }
+
   if (device === "iPhone") {
     els.voiceTipBox.innerHTML = `
-      <strong>✨ How to download additional voices on iPhone</strong>
       <ul class="voice-tip-list">
         <li><strong>Fastest way:</strong> Open <strong>Settings</strong>, pull down to <strong>Search</strong>, type <strong>Voices</strong>, and tap <strong>Voices</strong> under <em>Read &amp; Speak</em> or <em>Spoken Content</em>.</li>
         <li><strong>Manual path:</strong> <strong>Settings → Accessibility → Read &amp; Speak</strong> <em>(iOS 26+)</em> or <strong>Spoken Content</strong> <em>(iOS 18 &amp; earlier)</em> → <strong>Voices</strong> → tap a language (e.g. <strong>English</strong>) → tap a voice (e.g. <em>Samantha</em>, <em>Daniel</em>, <em>Ava</em>, <em>Zoe</em>) → tap the <strong>↓ download icon</strong> next to <strong>Enhanced</strong> or <strong>Premium</strong>.</li>
@@ -2493,7 +2798,6 @@ function updateVoiceTipUI() {
     `;
   } else if (device === "iPad") {
     els.voiceTipBox.innerHTML = `
-      <strong>✨ How to download additional voices on iPad</strong>
       <ul class="voice-tip-list">
         <li><strong>Fastest way:</strong> Open <strong>Settings</strong>, tap <strong>Search</strong> at the top of the left sidebar, type <strong>Voices</strong>, and tap <strong>Voices</strong> under <em>Read &amp; Speak</em> or <em>Spoken Content</em>.</li>
         <li><strong>Manual path:</strong> In the left sidebar tap <strong>Accessibility</strong>, then on the right under <em>Vision</em> tap <strong>Read &amp; Speak</strong> <em>(iPadOS 26+)</em> or <strong>Spoken Content</strong> <em>(iPadOS 18 &amp; earlier)</em> → <strong>Voices</strong> → tap a language (e.g. <strong>English</strong>) → tap a voice (e.g. <em>Samantha</em>, <em>Daniel</em>, <em>Ava</em>, <em>Zoe</em>) → tap the <strong>↓ download icon</strong> next to <strong>Enhanced</strong> or <strong>Premium</strong>.</li>
@@ -2503,7 +2807,6 @@ function updateVoiceTipUI() {
     `;
   } else {
     els.voiceTipBox.innerHTML = `
-      <strong>✨ How to download additional voices</strong>
       <ul class="voice-tip-list">
         <li><strong>iPhone &amp; iPad:</strong> Open <strong>Settings</strong> → search for <strong>Voices</strong> (or go to <strong>Accessibility → Read &amp; Speak / Spoken Content → Voices</strong>) → tap a language (e.g. <strong>English</strong>) → tap a voice → tap the <strong>↓ download icon</strong> next to <strong>Enhanced</strong> or <strong>Premium</strong>, then force-close &amp; reopen Book Reader.</li>
         <li><strong>Mac:</strong> Open <strong>System Settings → Accessibility → Read &amp; Speak (or Spoken Content) → System Voice → Manage Voices</strong>.</li>

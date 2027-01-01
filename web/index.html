@@ -240,15 +240,17 @@
       <input id="voiceSearchInput" class="search-input" type="search" placeholder="Search voices…" />
       <div id="voiceCountStatus" class="voice-count-status" aria-live="polite"></div>
       <div id="voiceList" class="voice-list"></div>
-      <div id="voiceTipBox" class="voice-tip">
-        <strong>✨ How to download additional voices on iPhone &amp; iPad</strong>
-        <ul class="voice-tip-list">
-          <li><strong>Fastest way (any iOS / iPadOS):</strong> Open <strong>Settings</strong>, search for <strong>Voices</strong>, and open <strong>Read &amp; Speak → Voices</strong> (or <strong>Spoken Content → Voices</strong>).</li>
-          <li><strong>Manual path:</strong> <strong>Settings → Accessibility → Read &amp; Speak</strong> <em>(iOS/iPadOS 26+)</em> or <strong>Spoken Content</strong> <em>(iOS/iPadOS 18 &amp; earlier)</em> → <strong>Voices</strong> → tap a language (e.g. <strong>English</strong>) → tap a voice (e.g. <em>Samantha</em>, <em>Daniel</em>, <em>Ava</em>, <em>Zoe</em>) → tap the <strong>↓ download icon</strong> next to <strong>Enhanced</strong> or <strong>Premium</strong>.</li>
-          <li><strong>After downloading:</strong> Force-close Book Reader (swipe up in the App Switcher) and reopen it so Safari reloads its voice list.</li>
-          <li><strong>Safari note:</strong> Apple's iOS/iPadOS Safari limits which voices web apps can access (most <strong>Enhanced</strong> voices work; some <strong>Siri / Premium</strong> voices are restricted by Apple to native apps only).</li>
-        </ul>
-      </div>
+      <details id="voiceTipDetails" class="voice-tip-details">
+        <summary id="voiceTipSummary" class="voice-tip-summary">✨ How to download more voices</summary>
+        <div id="voiceTipBox" class="voice-tip-content">
+          <ul class="voice-tip-list">
+            <li><strong>Fastest way (any iOS / iPadOS):</strong> Open <strong>Settings</strong>, search for <strong>Voices</strong>, and open <strong>Read &amp; Speak → Voices</strong> (or <strong>Spoken Content → Voices</strong>).</li>
+            <li><strong>Manual path:</strong> <strong>Settings → Accessibility → Read &amp; Speak</strong> <em>(iOS/iPadOS 26+)</em> or <strong>Spoken Content</strong> <em>(iOS/iPadOS 18 &amp; earlier)</em> → <strong>Voices</strong> → tap a language (e.g. <strong>English</strong>) → tap a voice (e.g. <em>Samantha</em>, <em>Daniel</em>, <em>Ava</em>, <em>Zoe</em>) → tap the <strong>↓ download icon</strong> next to <strong>Enhanced</strong> or <strong>Premium</strong>.</li>
+            <li><strong>After downloading:</strong> Force-close Book Reader (swipe up in the App Switcher) and reopen it so Safari reloads its voice list.</li>
+            <li><strong>Safari note:</strong> Apple's iOS/iPadOS Safari limits which voices web apps can access (most <strong>Enhanced</strong> voices work; some <strong>Siri / Premium</strong> voices are restricted by Apple to native apps only).</li>
+          </ul>
+        </div>
+      </details>
     </div>
   </div>
 
