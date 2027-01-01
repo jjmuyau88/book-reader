@@ -7,6 +7,8 @@ public struct ReaderWorkspaceView: View {
     @ObservedObject public var speechController: SpeechController
 
     @ViewState private var document: PDFDocument?
+    @ViewState private var isDownloadingFromCloud = false
+    @ViewState private var bookLoadTask: Task<Void, Never>?
     @ViewState private var outlineItems: [OutlineItem] = []
     @ViewState private var outlineSource: OutlineSource = .embedded
     @ViewState private var isExtractingOutline = false
@@ -23,6 +25,17 @@ public struct ReaderWorkspaceView: View {
     @ViewState private var isAutoScaling = true
     @ViewState private var isPickingStartPoint = false
     @ViewState private var selectedTextLocation: PDFTextSelectionLocation?
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
+
+    private var isCompactWidth: Bool {
+        #if os(iOS)
+        return horizontalSizeClass == .compact
+        #else
+        return false
+        #endif
+    }
 
     public init(
         book: Book,
@@ -78,6 +91,20 @@ public struct ReaderWorkspaceView: View {
                     isPickingStartPoint: $isPickingStartPoint,
                     selectedTextLocation: selectedTextLocation
                 )
+            } else if isDownloadingFromCloud {
+                VStack(spacing: 12) {
+                    ProgressView()
+                        .controlSize(.large)
+                    Text("Downloading from iCloud Drive…")
+                        .font(.headline)
+                    Text(liveBook.title)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .padding(24)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(theme.canvasBackgroundColor)
             } else {
                 ContentUnavailableView(
                     "Unable to Open PDF",
@@ -174,6 +201,7 @@ public struct ReaderWorkspaceView: View {
             issueZoom(.fitToView)
         }
         .onDisappear {
+            bookLoadTask?.cancel()
             outlineExtractionTask?.cancel()
             speechController.stop()
         }
@@ -181,13 +209,15 @@ public struct ReaderWorkspaceView: View {
 
     private var zoomControls: some View {
         HStack(spacing: 4) {
-            Button {
-                issueZoom(.zoomOut)
-            } label: {
-                Image(systemName: "minus.magnifyingglass")
+            if !isCompactWidth {
+                Button {
+                    issueZoom(.zoomOut)
+                } label: {
+                    Image(systemName: "minus.magnifyingglass")
+                }
+                .disabled(currentScaleFactor <= PDFZoomMath.minScale + 0.01)
+                .help("Zoom Out (⌘-)")
             }
-            .disabled(currentScaleFactor <= PDFZoomMath.minScale + 0.01)
-            .help("Zoom Out (⌘-)")
 
             Button {
                 showingZoomPopover.toggle()
@@ -269,17 +299,24 @@ public struct ReaderWorkspaceView: View {
                     }
                 }
                 .padding(14)
+                #if os(macOS)
                 .frame(width: 268)
+                #else
+                .frame(minWidth: 250, idealWidth: 280, maxWidth: .infinity)
+                .presentationDetents([.fraction(0.35), .medium])
+                #endif
             }
             .help("Zoom Options")
 
-            Button {
-                issueZoom(.zoomIn)
-            } label: {
-                Image(systemName: "plus.magnifyingglass")
+            if !isCompactWidth {
+                Button {
+                    issueZoom(.zoomIn)
+                } label: {
+                    Image(systemName: "plus.magnifyingglass")
+                }
+                .disabled(currentScaleFactor >= PDFZoomMath.maxScale - 0.01)
+                .help("Zoom In (⌘+)")
             }
-            .disabled(currentScaleFactor >= PDFZoomMath.maxScale - 0.01)
-            .help("Zoom In (⌘+)")
         }
     }
 
@@ -380,34 +417,59 @@ public struct ReaderWorkspaceView: View {
     }
 
     private func loadBook() {
+        bookLoadTask?.cancel()
         outlineExtractionTask?.cancel()
 
-        let url = libraryStore.pdfURL(for: liveBook)
-        let loaded = PDFDocument(url: url)
+        let targetBook = liveBook
+        if libraryStore.isPDFDownloaded(for: targetBook) {
+            isDownloadingFromCloud = false
+            finishLoadingBook(targetBook, from: libraryStore.pdfURL(for: targetBook))
+            return
+        }
+
+        document = nil
+        outlineItems = []
+        isExtractingOutline = false
+        isDownloadingFromCloud = true
+        let targetBookID = targetBook.id
+
+        bookLoadTask = Task {
+            let readyURL = await libraryStore.preparePDFForReading(for: targetBook)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard self.liveBook.id == targetBookID else { return }
+                self.isDownloadingFromCloud = false
+                self.finishLoadingBook(self.liveBook, from: readyURL)
+            }
+        }
+    }
+
+    private func finishLoadingBook(_ targetBook: Book, from url: URL?) {
+        let loaded = url.flatMap { PDFDocument(url: $0) }
         self.document = loaded
         self.isAutoScaling = true
         self.zoomCommand = nil
         self.isPickingStartPoint = false
         self.selectedTextLocation = nil
 
-        let restoredPage = max(0, min(liveBook.lastPageIndex, max((loaded?.pageCount ?? 1) - 1, 0)))
+        let restoredPage = max(0, min(targetBook.lastPageIndex, max((loaded?.pageCount ?? 1) - 1, 0)))
         self.currentPageIndex = restoredPage
 
         speechController.onPageChangeRequested = { newPage in
             self.currentPageIndex = newPage
         }
         speechController.onPositionChanged = { pageIdx, sentenceIdx in
-            libraryStore.updateReadingPosition(for: liveBook.id, pageIndex: pageIdx, sentenceIndex: sentenceIdx)
+            libraryStore.updateReadingPosition(for: targetBook.id, pageIndex: pageIdx, sentenceIndex: sentenceIdx)
         }
         speechController.loadDocument(
             loaded,
-            bookTitle: liveBook.title,
+            bookTitle: targetBook.title,
             initialPageIndex: restoredPage,
-            initialSentenceIndex: liveBook.lastSentenceIndex
+            initialSentenceIndex: targetBook.lastSentenceIndex
         )
 
         // Check fast embedded outline first; fall back to background auto-extraction when unavailable.
-        if let loaded {
+        if let loaded, let url {
             let embedded = PDFOutlineExtractor.extractEmbeddedOutline(from: loaded)
             if !embedded.isEmpty {
                 self.outlineItems = embedded
@@ -417,7 +479,7 @@ public struct ReaderWorkspaceView: View {
                 self.outlineItems = []
                 self.outlineSource = .detectedSections
                 self.isExtractingOutline = true
-                let targetBookID = liveBook.id
+                let targetBookID = targetBook.id
                 self.outlineExtractionTask = Task.detached(priority: .userInitiated) {
                     let extracted: ExtractedOutline
                     if let backgroundDoc = PDFDocument(url: url) {

@@ -138,4 +138,100 @@ struct LibraryStoreTests {
         #expect(reloaded.theme == .sepia)
         #expect(reloaded.invertPDFInDarkMode == false)
     }
+
+    @Test("Migrates local books into a shared sync folder and persists sync connection across reloads")
+    func syncFolderMigrationAndPersistence() throws {
+        let localEnv = makeTestEnvironment()
+        let syncFolder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("BookReaderSync-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: syncFolder, withIntermediateDirectories: true)
+        defer {
+            localEnv.defaults.removePersistentDomain(forName: localEnv.suiteName)
+            try? FileManager.default.removeItem(at: localEnv.tempDir)
+            try? FileManager.default.removeItem(at: syncFolder)
+        }
+
+        let pdfURL = try TestPDFGenerator.makeSamplePDF(pages: ["Page 1", "Page 2"], title: "Local Book")
+        defer { try? FileManager.default.removeItem(at: pdfURL) }
+
+        let store = LibraryStore(storageDirectory: localEnv.tempDir, userDefaults: localEnv.defaults)
+        let book = try store.importPDF(from: pdfURL)
+        store.updateReadingPosition(for: book.id, pageIndex: 1, sentenceIndex: 3)
+
+        try store.setSyncFolder(to: syncFolder)
+        #expect(store.isSyncEnabled)
+        #expect(store.syncFolderName == syncFolder.lastPathComponent)
+        #expect(FileManager.default.fileExists(atPath: store.pdfURL(for: book).path))
+        #expect(store.pdfURL(for: book).path.hasPrefix(syncFolder.standardizedFileURL.path))
+
+        let reloaded = LibraryStore(storageDirectory: localEnv.tempDir, userDefaults: localEnv.defaults)
+        #expect(reloaded.isSyncEnabled)
+        #expect(reloaded.books.count == 1)
+        #expect(reloaded.books.first?.lastPageIndex == 1)
+        #expect(reloaded.books.first?.lastSentenceIndex == 3)
+    }
+
+    @Test("Syncs books, reading progress, bookmarks, and deletions across two devices sharing a folder")
+    func twoDeviceSyncAndTombstones() throws {
+        let deviceAEnv = makeTestEnvironment()
+        let deviceBEnv = makeTestEnvironment()
+        let sharedFolder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("BookReaderShared-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: sharedFolder, withIntermediateDirectories: true)
+        defer {
+            deviceAEnv.defaults.removePersistentDomain(forName: deviceAEnv.suiteName)
+            deviceBEnv.defaults.removePersistentDomain(forName: deviceBEnv.suiteName)
+            try? FileManager.default.removeItem(at: deviceAEnv.tempDir)
+            try? FileManager.default.removeItem(at: deviceBEnv.tempDir)
+            try? FileManager.default.removeItem(at: sharedFolder)
+        }
+
+        let pdf1 = try TestPDFGenerator.makeSamplePDF(pages: ["One", "Two", "Three"], title: "Book One")
+        let pdf2 = try TestPDFGenerator.makeSamplePDF(pages: ["Alpha", "Beta"], title: "Book Two")
+        defer {
+            try? FileManager.default.removeItem(at: pdf1)
+            try? FileManager.default.removeItem(at: pdf2)
+        }
+
+        let deviceA = LibraryStore(storageDirectory: deviceAEnv.tempDir, userDefaults: deviceAEnv.defaults)
+        let book1 = try deviceA.importPDF(from: pdf1)
+        deviceA.updateReadingPosition(for: book1.id, pageIndex: 1, sentenceIndex: 0)
+        try deviceA.setSyncFolder(to: sharedFolder)
+
+        // Device B connects to the same folder, receives Book One, advances reading position, adds bookmark + Book Two.
+        let deviceB = LibraryStore(storageDirectory: deviceBEnv.tempDir, userDefaults: deviceBEnv.defaults)
+        try deviceB.setSyncFolder(to: sharedFolder)
+        #expect(deviceB.books.count == 1)
+        #expect(deviceB.books.first?.id == book1.id)
+
+        Thread.sleep(forTimeInterval: 0.02)
+        deviceB.updateReadingPosition(for: book1.id, pageIndex: 2, sentenceIndex: 4)
+        deviceB.addBookmark(for: book1.id, pageIndex: 2, label: "Ending", excerpt: "Three")
+        let book2 = try deviceB.importPDF(from: pdf2)
+
+        // Device A refreshes and merges Book Two plus Book One's newer progress & bookmark.
+        deviceA.refreshFromSyncFolder()
+        #expect(deviceA.books.count == 2)
+        let syncedBook1 = try #require(deviceA.books.first { $0.id == book1.id })
+        #expect(syncedBook1.lastPageIndex == 2)
+        #expect(syncedBook1.lastSentenceIndex == 4)
+        #expect(syncedBook1.bookmarks.count == 1)
+        #expect(syncedBook1.bookmarks.first?.displayTitle == "Ending")
+        #expect(deviceA.books.contains { $0.id == book2.id })
+
+        // Device B deletes Book One; Device A refreshes and Book One stays deleted (tombstone wins).
+        Thread.sleep(forTimeInterval: 0.02)
+        deviceB.deleteBook(syncedBook1)
+        deviceA.refreshFromSyncFolder()
+        #expect(deviceA.books.count == 1)
+        #expect(deviceA.books.first?.id == book2.id)
+
+        // Disconnecting keeps a local copy of remaining books on Device A.
+        deviceA.clearSyncFolder(keepLocalCopy: true)
+        #expect(!deviceA.isSyncEnabled)
+        #expect(deviceA.books.count == 1)
+        #expect(deviceA.books.first?.id == book2.id)
+        #expect(FileManager.default.fileExists(atPath: deviceA.pdfURL(for: book2).path))
+        #expect(deviceA.pdfURL(for: book2).path.hasPrefix(deviceAEnv.tempDir.standardizedFileURL.path))
+    }
 }

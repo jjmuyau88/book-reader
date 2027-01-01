@@ -16,7 +16,7 @@ LAUNCH_AFTER_INSTALL="true"
 
 usage() {
     cat <<'EOF'
-Book Reader — iPad Installer
+Book Reader — iPhone & iPad Installer
 
 Usage:
   ./scripts/install_ipad.sh [options]
@@ -24,15 +24,17 @@ Usage:
 Options:
   --team <TEAM_ID>        Apple Development Team ID (10-character ID from Xcode / Apple ID)
   --bundle-id <ID>        Custom bundle identifier (e.g. com.yourname.bookreader)
-  --device <UDID>         Target iPad identifier (auto-detected if only one iPad is connected)
-  --ipa-only              Build BookReader.ipa without installing to a connected iPad
-  --simulator             Build and run on an iPad Simulator instead of a physical iPad
+  --device <TARGET>       Target iPhone/iPad UDID, name, 'iphone', 'ipad', or 'all'
+  --ipa-only              Build BookReader.ipa without installing to a connected device
+  --simulator             Build and run on an iOS/iPadOS Simulator instead of a physical device
   --config <Debug|Release> Build configuration (default: Release)
-  --no-launch             Install on iPad without auto-launching
+  --no-launch             Install on device without auto-launching
   -h, --help              Show this help message
 
 Examples:
   ./scripts/install_ipad.sh
+  ./scripts/install_ipad.sh --device iphone
+  ./scripts/install_ipad.sh --device all
   ./scripts/install_ipad.sh --team ABCDE12345 --bundle-id com.joel.bookreader
   ./scripts/install_ipad.sh --ipa-only
   ./scripts/install_ipad.sh --simulator
@@ -82,7 +84,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 echo "=================================================="
-echo "  Book Reader — iPad Installer"
+echo "  Book Reader — iPhone & iPad Installer"
 echo "=================================================="
 echo ""
 
@@ -179,24 +181,9 @@ PY
 fi
 
 # 3. Auto-detect Apple Development Team if not passed via --team.
+# Prefer Xcode Accounts first because Keychain certificate CNs on Personal Teams
+# contain the Apple account ID rather than the actual 10-character Team ID (OU).
 TEAM_SOURCE=""
-if [[ -z "${TEAM_ID}" ]]; then
-    TEAM_ID="$(security find-identity -v -p codesigning 2>/dev/null | python3 -c '
-import re, sys
-text = sys.stdin.read()
-matches = re.findall(r"Apple Development:.*?\(([A-Z0-9]{10})\)", text)
-if not matches:
-    matches = re.findall(r"\(([A-Z0-9]{10})\)", text)
-if matches:
-    print(matches[0])
-' || true)"
-    if [[ -n "${TEAM_ID}" ]]; then
-        TEAM_SOURCE="Keychain"
-    fi
-fi
-
-# Fallback: read the Apple Team ID directly from Xcode Accounts preferences
-# (handles first-time installs before Xcode has created a Keychain certificate).
 if [[ -z "${TEAM_ID}" ]]; then
     TEAM_INFO="$(defaults export com.apple.dt.Xcode - 2>/dev/null | python3 -c '
 import plistlib, re, sys
@@ -230,6 +217,24 @@ if teams:
     fi
 fi
 
+# Fallback: read the certificate's OU (Team ID) from Keychain.
+if [[ -z "${TEAM_ID}" ]]; then
+    TEAM_ID="$(security find-certificate -a -c "Apple Development" -p 2>/dev/null | python3 -c '
+import re, subprocess, sys
+pem = sys.stdin.read()
+certs = re.findall(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", pem, re.S)
+for cert in certs:
+    out = subprocess.run(["openssl", "x509", "-noout", "-subject"], input=cert, text=True, capture_output=True).stdout
+    m = re.search(r"OU\s*=\s*([A-Z0-9]{10})\b", out)
+    if m:
+        print(m.group(1))
+        sys.exit(0)
+' || true)"
+    if [[ -n "${TEAM_ID}" ]]; then
+        TEAM_SOURCE="Keychain Certificate OU"
+    fi
+fi
+
 if [[ -z "${TEAM_ID}" ]]; then
     if [[ -t 0 ]]; then
         echo "Could not auto-detect an Apple Development team from Keychain or Xcode Accounts."
@@ -255,16 +260,17 @@ echo "Signing Team: ${TEAM_ID}${TEAM_SOURCE:+ [detected via ${TEAM_SOURCE}]}"
 echo "Bundle ID:    ${BUNDLE_ID}"
 echo ""
 
-# 4. If installing directly to a connected iPad, detect the iPad first.
-DEVICE_NAME=""
+# 4. If installing directly to a connected iPhone/iPad, detect connected devices first.
+SELECTED_DEVICES=()
 if [[ "${MODE}" == "device" ]]; then
-    echo "Searching for connected iPads (USB or Wi-Fi)..."
+    echo "Searching for connected iPhones & iPads (USB or Wi-Fi)..."
     DEVICES_JSON="${BUILD_ROOT}/devices.json"
     xcrun devicectl list devices --json-output "${DEVICES_JSON}" >/dev/null 2>&1 || true
 
-    DETECTED="$(python3 - "${DEVICES_JSON}" "${DEVICE_ID}" <<'PY'
+    DETECTED_ALL="$(python3 - "${DEVICES_JSON}" "${DEVICE_ID}" <<'PY'
 import json, sys
-path, requested = sys.argv[1], sys.argv[2]
+path, requested = sys.argv[1], sys.argv[2].strip()
+req_lower = requested.lower()
 try:
     with open(path) as f:
         data = json.load(f)
@@ -279,7 +285,7 @@ def parse_dev_mode(val):
     return ""
 
 devices = data.get("result", {}).get("devices", [])
-ipads = []
+ios_devices = []
 for d in devices:
     props = d.get("properties") or {}
     hw = props.get("hardware") or d.get("hardwareProperties") or {}
@@ -288,8 +294,9 @@ for d in devices:
     cp = props.get("connection") or d.get("connectionProperties") or {}
 
     platform = (hw.get("osPlatform") or hw.get("platform") or "").lower()
+    family = (hw.get("productFamily") or hw.get("deviceType") or "").lower()
     marketing = hw.get("marketingName") or hw.get("productFamily") or hw.get("deviceType") or ""
-    name = st.get("name") or dp.get("name") or marketing or "iPad"
+    name = st.get("name") or dp.get("name") or marketing or "iOS Device"
     ident = d.get("identifier") or hw.get("udid") or ""
     udid = hw.get("udid") or ident
     tunnel = (cp.get("state") or cp.get("tunnelState") or "").lower()
@@ -297,127 +304,180 @@ for d in devices:
     dev_mode = parse_dev_mode(st.get("developerModeStatus") or dp.get("developerModeStatus"))
     pairing = (cp.get("pairingState") or "").lower()
 
-    if "ipad" in marketing.lower() or "ipad" in name.lower() or (platform == "ios" and "ipad" in str(hw).lower()):
-        ipads.append((ident, udid, name, tunnel, transport, dev_mode, pairing))
+    is_iphone = "iphone" in family or "iphone" in marketing.lower()
+    is_ipad = "ipad" in family or "ipad" in marketing.lower()
+    if platform == "ios" or is_iphone or is_ipad:
+        kind = "iPhone" if is_iphone else ("iPad" if is_ipad else "iOS")
+        ios_devices.append((ident, udid, name, kind, tunnel, transport, dev_mode, pairing))
 
-if requested:
-    for item in ipads:
-        if requested in (item[0], item[1]):
-            print(f"{item[0]}\t{item[1]}\t{item[2]}\t{item[5]}\t{item[6]}")
-            sys.exit(0)
+ios_devices.sort(key=lambda x: (x[4] != "connected", x[5] != "wired", x[2].lower()))
 
-if ipads:
-    # Prefer connected/wired iPads first.
-    ipads.sort(key=lambda x: (x[3] != "connected", x[4] != "wired"))
-    print(f"{ipads[0][0]}\t{ipads[0][1]}\t{ipads[0][2]}\t{ipads[0][5]}\t{ipads[0][6]}")
+if req_lower and req_lower != "all":
+    matched = []
+    for item in ios_devices:
+        if req_lower in (item[0].lower(), item[1].lower(), item[2].lower(), item[3].lower()):
+            matched.append(item)
+        elif req_lower in item[2].lower():
+            matched.append(item)
+    ios_devices = matched
+
+for item in ios_devices:
+    print(f"{item[0]}\t{item[1]}\t{item[2]}\t{item[3]}\t{item[6]}\t{item[7]}\t{item[4]}")
 PY
 )"
     rm -f "${DEVICES_JSON}"
 
-    if [[ -z "${DETECTED}" ]]; then
-        echo "No connected iPad detected."
+    if [[ -z "${DETECTED_ALL}" ]]; then
+        if [[ -n "${DEVICE_ID}" ]]; then
+            echo "No connected iPhone/iPad matched '--device ${DEVICE_ID}'."
+        else
+            echo "No connected iPhone or iPad detected."
+        fi
         echo ""
-        echo "Make sure your iPad is:"
+        echo "Make sure your iPhone or iPad is:"
         echo "  • Plugged into this Mac with a USB cable (and unlocked)"
         echo "  • Tapped 'Trust This Computer' when prompted"
         echo "  • Developer Mode enabled (Settings → Privacy & Security → Developer Mode)"
         echo ""
-        echo "Tip: You can still build a standalone .ipa file with:"
+        echo "Tip: You can still build a standalone Universal .ipa file with:"
         echo "  ./scripts/install_ipad.sh --ipa-only --team ${TEAM_ID}"
         exit 1
     fi
 
-    DEVICECLT_ID="$(echo "${DETECTED}" | cut -f1)"
-    TARGET_UDID="$(echo "${DETECTED}" | cut -f2)"
-    DEVICE_NAME="$(echo "${DETECTED}" | cut -f3)"
-    DEV_MODE="$(echo "${DETECTED}" | cut -f4)"
-    PAIRING_STATE="$(echo "${DETECTED}" | cut -f5)"
-    echo "Found iPad:   ${DEVICE_NAME} (${TARGET_UDID})"
+    ALL_LINES=()
+    while IFS= read -r line; do
+        [[ -n "${line}" ]] && ALL_LINES+=("${line}")
+    done <<< "${DETECTED_ALL}"
 
-    if [[ -n "${PAIRING_STATE}" && "${PAIRING_STATE}" != "paired" ]]; then
-        echo ""
-        echo "${DEVICE_NAME} is not paired with this Mac yet (state: ${PAIRING_STATE})."
-        echo "Unlock your iPad, tap 'Trust This Computer', enter your passcode, then re-run this installer."
-        exit 1
+    if [[ "${#ALL_LINES[@]}" -eq 1 || "$(echo "${DEVICE_ID}" | tr '[:upper:]' '[:lower:]')" == "all" ]]; then
+        SELECTED_DEVICES=("${ALL_LINES[@]}")
+    elif [[ -t 0 ]]; then
+        echo "Multiple iOS devices detected:"
+        idx=1
+        for row in "${ALL_LINES[@]}"; do
+            r_udid="$(echo "${row}" | cut -f2)"
+            r_name="$(echo "${row}" | cut -f3)"
+            r_kind="$(echo "${row}" | cut -f4)"
+            r_conn="$(echo "${row}" | cut -f7)"
+            echo "  ${idx}) ${r_name} [${r_kind}] (${r_udid}) — ${r_conn:-unknown}"
+            idx=$((idx + 1))
+        done
+        echo "  a) Install on ALL listed devices"
+        read -r -p "Choose device [1-${#ALL_LINES[@]} or a] (default: 1): " CHOICE
+        CHOICE="${CHOICE:-1}"
+        if [[ "$(echo "${CHOICE}" | tr '[:upper:]' '[:lower:]')" == "a" ]]; then
+            SELECTED_DEVICES=("${ALL_LINES[@]}")
+        elif [[ "${CHOICE}" =~ ^[0-9]+$ ]] && (( CHOICE >= 1 && CHOICE <= ${#ALL_LINES[@]} )); then
+            SELECTED_DEVICES=("${ALL_LINES[$((CHOICE - 1))]}")
+        else
+            echo "Invalid selection: ${CHOICE}"
+            exit 1
+        fi
+    else
+        SELECTED_DEVICES=("${ALL_LINES[0]}")
     fi
 
-    if [[ "${DEV_MODE}" == "disabled" ]]; then
-        echo ""
-        echo "Developer Mode is currently OFF on ${DEVICE_NAME}."
-        echo "iPadOS requires Developer Mode to install and run apps signed with your Apple ID."
-        echo ""
-        echo "To enable it on your iPad:"
-        echo "  1. Open Settings → Privacy & Security → Developer Mode"
-        echo "  2. Toggle Developer Mode ON and tap Restart"
-        echo "  3. After the iPad restarts, unlock it and confirm 'Turn On'"
-        echo "  4. Re-run this installer (double-click 'Install on iPad.command' or run ./scripts/install_ipad.sh)"
-        exit 1
-    fi
+    for row in "${SELECTED_DEVICES[@]}"; do
+        TARGET_UDID="$(echo "${row}" | cut -f2)"
+        DEVICE_NAME="$(echo "${row}" | cut -f3)"
+        DEVICE_KIND="$(echo "${row}" | cut -f4)"
+        DEV_MODE="$(echo "${row}" | cut -f5)"
+        PAIRING_STATE="$(echo "${row}" | cut -f6)"
+        echo "Target ${DEVICE_KIND}: ${DEVICE_NAME} (${TARGET_UDID})"
+
+        if [[ -n "${PAIRING_STATE}" && "${PAIRING_STATE}" != "paired" ]]; then
+            echo ""
+            echo "${DEVICE_NAME} is not paired with this Mac yet (state: ${PAIRING_STATE})."
+            echo "Unlock your ${DEVICE_KIND}, tap 'Trust This Computer', enter your passcode, then re-run this installer."
+            exit 1
+        fi
+
+        if [[ "${DEV_MODE}" == "disabled" ]]; then
+            echo ""
+            echo "Developer Mode is currently OFF on ${DEVICE_NAME}."
+            echo "iOS / iPadOS requires Developer Mode to install and run apps signed with your Apple ID."
+            echo ""
+            echo "To enable it on your ${DEVICE_KIND}:"
+            echo "  1. Open Settings → Privacy & Security → Developer Mode"
+            echo "  2. Toggle Developer Mode ON and tap Restart"
+            echo "  3. After it restarts, unlock it and confirm 'Turn On'"
+            echo "  4. Re-run this installer (double-click 'Install on iPhone & iPad.command' or run ./scripts/install_ipad.sh)"
+            exit 1
+        fi
+    done
     echo ""
 fi
 
-# 5. Build signed iPadOS app and package BookReader.ipa.
-echo "Building BookReader (${CONFIGURATION}) for iPadOS..."
-DESTINATION="generic/platform=iOS"
-if [[ -n "${TARGET_UDID:-}" ]]; then
-    DESTINATION="platform=iOS,id=${TARGET_UDID}"
-fi
+# 5. Build signed Universal iOS/iPadOS app and package BookReader.ipa.
+build_and_package() {
+    local dest="$1"
+    echo "Building BookReader (${CONFIGURATION}) for iPhone & iPad (${dest})..."
+    xcodebuild \
+        -project "${PROJECT_PATH}" \
+        -scheme "${SCHEME}" \
+        -configuration "${CONFIGURATION}" \
+        -destination "${dest}" \
+        -derivedDataPath "${DERIVED_DATA}" \
+        -allowProvisioningUpdates \
+        -allowProvisioningDeviceRegistration \
+        DEVELOPMENT_TEAM="${TEAM_ID}" \
+        PRODUCT_BUNDLE_IDENTIFIER="${BUNDLE_ID}" \
+        build
 
-xcodebuild \
-    -project "${PROJECT_PATH}" \
-    -scheme "${SCHEME}" \
-    -configuration "${CONFIGURATION}" \
-    -destination "${DESTINATION}" \
-    -derivedDataPath "${DERIVED_DATA}" \
-    -allowProvisioningUpdates \
-    -allowProvisioningDeviceRegistration \
-    DEVELOPMENT_TEAM="${TEAM_ID}" \
-    PRODUCT_BUNDLE_IDENTIFIER="${BUNDLE_ID}" \
-    build
+    APP_PATH="${DERIVED_DATA}/Build/Products/${CONFIGURATION}-iphoneos/BookReader.app"
+    if [[ ! -d "${APP_PATH}" ]]; then
+        echo "Build succeeded, but BookReader.app was not found at ${APP_PATH}." >&2
+        exit 1
+    fi
 
-APP_PATH="${DERIVED_DATA}/Build/Products/${CONFIGURATION}-iphoneos/BookReader.app"
-if [[ ! -d "${APP_PATH}" ]]; then
-    echo "Build succeeded, but BookReader.app was not found at ${APP_PATH}." >&2
-    exit 1
-fi
-
-# Package a standard sideloadable .ipa (Payload/BookReader.app).
-IPA_PATH="${BUILD_ROOT}/BookReader.ipa"
-PAYLOAD_STAGE="${BUILD_ROOT}/PayloadStage"
-rm -rf "${PAYLOAD_STAGE}" "${IPA_PATH}"
-mkdir -p "${PAYLOAD_STAGE}/Payload"
-cp -R "${APP_PATH}" "${PAYLOAD_STAGE}/Payload/BookReader.app"
-(
-    cd "${PAYLOAD_STAGE}"
-    zip -qr "${IPA_PATH}" Payload
-)
-rm -rf "${PAYLOAD_STAGE}"
-
-echo ""
-echo "Created iPad installer package:"
-echo "  ${IPA_PATH}"
+    # Package a standard sideloadable .ipa (Payload/BookReader.app).
+    IPA_PATH="${BUILD_ROOT}/BookReader.ipa"
+    PAYLOAD_STAGE="${BUILD_ROOT}/PayloadStage"
+    rm -rf "${PAYLOAD_STAGE}" "${IPA_PATH}"
+    mkdir -p "${PAYLOAD_STAGE}/Payload"
+    cp -R "${APP_PATH}" "${PAYLOAD_STAGE}/Payload/BookReader.app"
+    (
+        cd "${PAYLOAD_STAGE}"
+        zip -qr "${IPA_PATH}" Payload
+    )
+    rm -rf "${PAYLOAD_STAGE}"
+}
 
 if [[ "${MODE}" == "ipa" ]]; then
+    build_and_package "generic/platform=iOS"
     echo ""
-    echo "You can install this .ipa on your iPad using Xcode Devices & Simulators,"
+    echo "Created Universal iPhone & iPad installer package:"
+    echo "  ${IPA_PATH}"
+    echo ""
+    echo "You can install this .ipa using Xcode Devices & Simulators,"
     echo "Apple Configurator, AltStore, or Sideloadly."
     exit 0
 fi
 
-# 6. Install directly onto the connected iPad and launch!
-echo ""
-echo "Installing BookReader onto ${DEVICE_NAME}..."
-xcrun devicectl device install app --device "${DEVICECLT_ID}" "${APP_PATH}"
+# 6. Build (registering each target device's provisioning profile) & install onto every selected device!
+for row in "${SELECTED_DEVICES[@]}"; do
+    DEVICECLT_ID="$(echo "${row}" | cut -f1)"
+    TARGET_UDID="$(echo "${row}" | cut -f2)"
+    DEVICE_NAME="$(echo "${row}" | cut -f3)"
+    build_and_package "platform=iOS,id=${TARGET_UDID}"
 
-if [[ "${LAUNCH_AFTER_INSTALL}" == "true" ]]; then
-    echo "Launching BookReader on ${DEVICE_NAME}..."
-    xcrun devicectl device process launch --device "${DEVICECLT_ID}" "${BUNDLE_ID}" || true
-fi
+    echo ""
+    echo "Installing BookReader onto ${DEVICE_NAME}..."
+    xcrun devicectl device install app --device "${DEVICECLT_ID}" "${APP_PATH}"
+
+    if [[ "${LAUNCH_AFTER_INSTALL}" == "true" ]]; then
+        echo "Launching BookReader on ${DEVICE_NAME}..."
+        xcrun devicectl device process launch --device "${DEVICECLT_ID}" "${BUNDLE_ID}" || true
+    fi
+
+    echo ""
+    echo "=================================================="
+    echo "  Installed Book Reader on ${DEVICE_NAME}!"
+    echo "=================================================="
+done
 
 echo ""
-echo "=================================================="
-echo "  Installed Book Reader on ${DEVICE_NAME}!"
-echo "=================================================="
+echo "Universal .ipa saved to: ${IPA_PATH}"
 echo "First time installing with a personal Apple ID?"
 echo "If iPad says 'Untrusted Developer', go to:"
 echo "  Settings → General → VPN & Device Management → Trust your Apple ID"

@@ -11,6 +11,7 @@ import UIKit
 public enum LibraryError: LocalizedError {
     case invalidPDF(String)
     case copyFailed(String)
+    case syncFolderUnavailable(String)
 
     public var errorDescription: String? {
         switch self {
@@ -18,6 +19,8 @@ public enum LibraryError: LocalizedError {
             return "Could not open \"\(name)\" as a valid PDF document."
         case .copyFailed(let message):
             return "Failed to save PDF to library: \(message)"
+        case .syncFolderUnavailable(let message):
+            return "Could not access sync folder: \(message)"
         }
     }
 }
@@ -34,16 +37,47 @@ public final class LibraryStore: ObservableObject {
     }
     @Published public var lastErrorMessage: String?
 
-    public let storageDirectory: URL
-    private let booksDirectory: URL
-    private let thumbnailsDirectory: URL
-    private let libraryFileURL: URL
+    @Published public private(set) var syncFolderURL: URL?
+    @Published public private(set) var syncFolderName: String?
+    @Published public private(set) var lastSyncedAt: Date?
+    @Published public private(set) var isSyncing: Bool = false
+    @Published public private(set) var syncStatusMessage: String?
+
+    public let localStorageDirectory: URL
     private let userDefaults: UserDefaults
     private let fileManager: FileManager
+    private var accessedSyncFolderURL: URL?
+    private var deletedBookTimestamps: [UUID: Date] = [:]
+
+    public var storageDirectory: URL {
+        syncFolderURL ?? localStorageDirectory
+    }
+
+    public var isSyncEnabled: Bool {
+        syncFolderURL != nil
+    }
+
+    private var booksDirectory: URL {
+        storageDirectory.appendingPathComponent("Books", isDirectory: true)
+    }
+
+    private var thumbnailsDirectory: URL {
+        storageDirectory.appendingPathComponent("Thumbnails", isDirectory: true)
+    }
+
+    private var libraryFileURL: URL {
+        storageDirectory.appendingPathComponent("library.json", isDirectory: false)
+    }
+
+    private var deletedBooksFileURL: URL {
+        storageDirectory.appendingPathComponent("deleted_books.json", isDirectory: false)
+    }
 
     private enum Keys {
         static let theme = "BookReader.readingTheme"
         static let invertPDFInDarkMode = "BookReader.invertPDFInDarkMode"
+        static let syncFolderBookmark = "BookReader.syncFolderBookmark"
+        static let syncFolderPath = "BookReader.syncFolderPath"
     }
 
     public init(
@@ -63,10 +97,7 @@ public final class LibraryStore: ObservableObject {
             resolvedRoot = appSupport.appendingPathComponent("BookReader", isDirectory: true)
         }
 
-        self.storageDirectory = resolvedRoot
-        self.booksDirectory = resolvedRoot.appendingPathComponent("Books", isDirectory: true)
-        self.thumbnailsDirectory = resolvedRoot.appendingPathComponent("Thumbnails", isDirectory: true)
-        self.libraryFileURL = resolvedRoot.appendingPathComponent("library.json", isDirectory: false)
+        self.localStorageDirectory = resolvedRoot
 
         if let savedTheme = userDefaults.string(forKey: Keys.theme),
            let parsedTheme = ReadingTheme(rawValue: savedTheme) {
@@ -81,8 +112,13 @@ public final class LibraryStore: ObservableObject {
             self.invertPDFInDarkMode = true
         }
 
-        ensureDirectoriesExist()
+        restoreSyncFolderBookmark()
+        ensureDirectoriesExist(in: self.storageDirectory)
         loadLibrary()
+    }
+
+    deinit {
+        accessedSyncFolderURL?.stopAccessingSecurityScopedResource()
     }
 
     public var selectedBook: Book? {
@@ -98,9 +134,282 @@ public final class LibraryStore: ObservableObject {
         thumbnailsDirectory.appendingPathComponent("\(book.id.uuidString).png", isDirectory: false)
     }
 
+    public func isPDFDownloaded(for book: Book) -> Bool {
+        let url = pdfURL(for: book)
+        guard fileManager.fileExists(atPath: url.path) else { return false }
+        if let values = try? url.resourceValues(forKeys: [.isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey]),
+           values.isUbiquitousItem == true,
+           let status = values.ubiquitousItemDownloadingStatus {
+            return status == .current || status == .downloaded
+        }
+        return true
+    }
+
+    /// Ensures a synced iCloud Drive PDF is downloaded locally before opening it in PDFKit.
+    public func preparePDFForReading(for book: Book, timeoutSeconds: Double = 20) async -> URL? {
+        let url = pdfURL(for: book)
+        triggerUbiquitousDownloadIfNeeded(at: url)
+
+        if isPDFDownloaded(for: book) {
+            return url
+        }
+
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            if isPDFDownloaded(for: book) {
+                return url
+            }
+        }
+
+        return fileManager.fileExists(atPath: url.path) ? url : nil
+    }
+
+    /// Connects Book Reader to a user-chosen sync folder (e.g. a folder inside iCloud Drive),
+    /// migrating and merging existing local books with any books already in that folder.
+    public func setSyncFolder(to folderURL: URL) throws {
+        let standardized = folderURL.standardizedFileURL
+        let granted = standardized.startAccessingSecurityScopedResource()
+
+        do {
+            ensureDirectoriesExist(in: standardized)
+            // Verify write access right away so read-only folders fail clearly.
+            let probeURL = standardized.appendingPathComponent(".bookreader-sync-probe-\(UUID().uuidString)")
+            try Data("ok".utf8).write(to: probeURL, options: .atomic)
+            try? fileManager.removeItem(at: probeURL)
+        } catch {
+            if granted {
+                standardized.stopAccessingSecurityScopedResource()
+            }
+            throw LibraryError.syncFolderUnavailable(error.localizedDescription)
+        }
+
+        let previousRoot = storageDirectory
+        let previousBooks = books
+        let previousTombstones = deletedBookTimestamps
+
+        // Read whatever already exists in the chosen sync folder (e.g. synced from another device).
+        let remoteLibraryURL = standardized.appendingPathComponent("library.json", isDirectory: false)
+        let remoteDeletedURL = standardized.appendingPathComponent("deleted_books.json", isDirectory: false)
+        triggerUbiquitousDownloadIfNeeded(at: remoteLibraryURL)
+        triggerUbiquitousDownloadIfNeeded(at: remoteDeletedURL)
+
+        let remoteBooks = readBooks(from: remoteLibraryURL) ?? []
+        let remoteTombstones = readTombstones(from: remoteDeletedURL)
+        let mergedTombstones = Self.mergeTombstones(previousTombstones, remoteTombstones)
+        let mergedBooks = Self.mergeLibraries(
+            local: previousBooks,
+            remote: remoteBooks,
+            tombstones: mergedTombstones
+        )
+
+        // Copy any local PDFs & thumbnails into the sync folder so other devices receive them.
+        if previousRoot.standardizedFileURL != standardized {
+            let previousBooksDir = previousRoot.appendingPathComponent("Books", isDirectory: true)
+            let previousThumbsDir = previousRoot.appendingPathComponent("Thumbnails", isDirectory: true)
+            let targetBooksDir = standardized.appendingPathComponent("Books", isDirectory: true)
+            let targetThumbsDir = standardized.appendingPathComponent("Thumbnails", isDirectory: true)
+
+            for book in mergedBooks {
+                let srcPDF = previousBooksDir.appendingPathComponent(book.storedFileName, isDirectory: false)
+                let dstPDF = targetBooksDir.appendingPathComponent(book.storedFileName, isDirectory: false)
+                if fileManager.fileExists(atPath: srcPDF.path), !fileManager.fileExists(atPath: dstPDF.path) {
+                    try? fileManager.copyItem(at: srcPDF, to: dstPDF)
+                }
+
+                let thumbName = "\(book.id.uuidString).png"
+                let srcThumb = previousThumbsDir.appendingPathComponent(thumbName, isDirectory: false)
+                let dstThumb = targetThumbsDir.appendingPathComponent(thumbName, isDirectory: false)
+                if fileManager.fileExists(atPath: srcThumb.path), !fileManager.fileExists(atPath: dstThumb.path) {
+                    try? fileManager.copyItem(at: srcThumb, to: dstThumb)
+                }
+            }
+        }
+
+        // Release old security scope if replacing a previous sync folder.
+        if let oldAccessed = accessedSyncFolderURL, oldAccessed != standardized {
+            oldAccessed.stopAccessingSecurityScopedResource()
+        }
+        accessedSyncFolderURL = granted ? standardized : nil
+
+        saveSyncFolderBookmark(for: standardized)
+        syncFolderURL = standardized
+        syncFolderName = standardized.lastPathComponent
+        deletedBookTimestamps = mergedTombstones
+        books = mergedBooks
+        if let currentSelected = selectedBookID, !books.contains(where: { $0.id == currentSelected }) {
+            selectedBookID = books.first?.id
+        } else if selectedBookID == nil {
+            selectedBookID = books.first?.id
+        }
+
+        writeBooks(books, to: libraryFileURL)
+        writeTombstones(deletedBookTimestamps, to: deletedBooksFileURL)
+        for book in books {
+            triggerUbiquitousDownloadIfNeeded(at: thumbnailURL(for: book))
+        }
+        lastSyncedAt = Date()
+        syncStatusMessage = "Synced \(books.count) book\(books.count == 1 ? "" : "s") with \(standardized.lastPathComponent)"
+    }
+
+    /// Disconnects the sync folder and switches back to local on-device storage.
+    public func clearSyncFolder(keepLocalCopy: Bool = true) {
+        guard let currentSyncRoot = syncFolderURL else { return }
+
+        ensureDirectoriesExist(in: localStorageDirectory)
+        if keepLocalCopy {
+            let srcBooksDir = currentSyncRoot.appendingPathComponent("Books", isDirectory: true)
+            let srcThumbsDir = currentSyncRoot.appendingPathComponent("Thumbnails", isDirectory: true)
+            let dstBooksDir = localStorageDirectory.appendingPathComponent("Books", isDirectory: true)
+            let dstThumbsDir = localStorageDirectory.appendingPathComponent("Thumbnails", isDirectory: true)
+
+            for book in books {
+                let srcPDF = srcBooksDir.appendingPathComponent(book.storedFileName, isDirectory: false)
+                let dstPDF = dstBooksDir.appendingPathComponent(book.storedFileName, isDirectory: false)
+                if fileManager.fileExists(atPath: srcPDF.path), !fileManager.fileExists(atPath: dstPDF.path) {
+                    try? fileManager.copyItem(at: srcPDF, to: dstPDF)
+                }
+
+                let thumbName = "\(book.id.uuidString).png"
+                let srcThumb = srcThumbsDir.appendingPathComponent(thumbName, isDirectory: false)
+                let dstThumb = dstThumbsDir.appendingPathComponent(thumbName, isDirectory: false)
+                if fileManager.fileExists(atPath: srcThumb.path), !fileManager.fileExists(atPath: dstThumb.path) {
+                    try? fileManager.copyItem(at: srcThumb, to: dstThumb)
+                }
+            }
+            writeBooks(books, to: localStorageDirectory.appendingPathComponent("library.json", isDirectory: false))
+            writeTombstones(deletedBookTimestamps, to: localStorageDirectory.appendingPathComponent("deleted_books.json", isDirectory: false))
+        }
+
+        accessedSyncFolderURL?.stopAccessingSecurityScopedResource()
+        accessedSyncFolderURL = nil
+        userDefaults.removeObject(forKey: Keys.syncFolderBookmark)
+        userDefaults.removeObject(forKey: Keys.syncFolderPath)
+        syncFolderURL = nil
+        syncFolderName = nil
+        lastSyncedAt = nil
+        syncStatusMessage = nil
+
+        loadLibrary()
+    }
+
+    /// Pulls and merges any updates written by another device into the shared sync folder.
+    public func refreshFromSyncFolder() {
+        guard isSyncEnabled else { return }
+        isSyncing = true
+        defer { isSyncing = false }
+
+        ensureDirectoriesExist(in: storageDirectory)
+        triggerUbiquitousDownloadIfNeeded(at: libraryFileURL)
+        triggerUbiquitousDownloadIfNeeded(at: deletedBooksFileURL)
+
+        let remoteBooks = readBooks(from: libraryFileURL) ?? []
+        let remoteTombstones = readTombstones(from: deletedBooksFileURL)
+        let mergedTombstones = Self.mergeTombstones(deletedBookTimestamps, remoteTombstones)
+        let mergedBooks = Self.mergeLibraries(
+            local: books,
+            remote: remoteBooks,
+            tombstones: mergedTombstones
+        )
+
+        deletedBookTimestamps = mergedTombstones
+        let previousSelected = selectedBookID
+        books = mergedBooks
+        if let previousSelected, books.contains(where: { $0.id == previousSelected }) {
+            selectedBookID = previousSelected
+        } else {
+            selectedBookID = books.first?.id
+        }
+
+        if mergedBooks != remoteBooks {
+            writeBooks(mergedBooks, to: libraryFileURL)
+        }
+        if mergedTombstones != remoteTombstones {
+            writeTombstones(mergedTombstones, to: deletedBooksFileURL)
+        }
+
+        for book in books {
+            triggerUbiquitousDownloadIfNeeded(at: thumbnailURL(for: book))
+        }
+
+        lastSyncedAt = Date()
+        syncStatusMessage = "Up to date (\(books.count) book\(books.count == 1 ? "" : "s"))"
+    }
+
+    /// Conflict-safe merge of two libraries (e.g. Mac + iPhone + iPad sharing an iCloud Drive folder).
+    public static func mergeLibraries(
+        local: [Book],
+        remote: [Book],
+        tombstones: [UUID: Date]
+    ) -> [Book] {
+        var byID: [UUID: Book] = [:]
+
+        func consider(_ candidate: Book) {
+            if let deletedAt = tombstones[candidate.id], deletedAt >= candidate.addedAt {
+                return
+            }
+            guard let existing = byID[candidate.id] else {
+                byID[candidate.id] = candidate
+                return
+            }
+            byID[candidate.id] = mergeBook(existing, candidate)
+        }
+
+        for book in remote { consider(book) }
+        for book in local { consider(book) }
+
+        return byID.values.sorted { lhs, rhs in
+            if lhs.addedAt != rhs.addedAt {
+                return lhs.addedAt > rhs.addedAt
+            }
+            return lhs.id.uuidString < rhs.id.uuidString
+        }
+    }
+
+    private static func mergeBook(_ lhs: Book, _ rhs: Book) -> Book {
+        let newer = rhs.updatedAt > lhs.updatedAt ? rhs : lhs
+        let older = rhs.updatedAt > lhs.updatedAt ? lhs : rhs
+
+        return Book(
+            id: newer.id,
+            title: newer.title.isEmpty ? older.title : newer.title,
+            author: newer.author ?? older.author,
+            storedFileName: newer.storedFileName,
+            originalFileName: newer.originalFileName,
+            pageCount: max(newer.pageCount, older.pageCount),
+            lastPageIndex: newer.lastPageIndex,
+            lastSentenceIndex: newer.lastSentenceIndex,
+            bookmarks: newer.bookmarks,
+            addedAt: min(lhs.addedAt, rhs.addedAt),
+            lastOpenedAt: maxOptionalDate(lhs.lastOpenedAt, rhs.lastOpenedAt),
+            updatedAt: max(lhs.updatedAt, rhs.updatedAt)
+        )
+    }
+
+    private static func mergeTombstones(_ lhs: [UUID: Date], _ rhs: [UUID: Date]) -> [UUID: Date] {
+        var merged = lhs
+        for (id, date) in rhs {
+            if let existing = merged[id] {
+                merged[id] = max(existing, date)
+            } else {
+                merged[id] = date
+            }
+        }
+        return merged
+    }
+
+    private static func maxOptionalDate(_ lhs: Date?, _ rhs: Date?) -> Date? {
+        switch (lhs, rhs) {
+        case (let a?, let b?): return max(a, b)
+        case (let a?, nil): return a
+        case (nil, let b?): return b
+        case (nil, nil): return nil
+        }
+    }
+
     @discardableResult
     public func importPDF(from sourceURL: URL) throws -> Book {
-        ensureDirectoriesExist()
+        ensureDirectoriesExist(in: storageDirectory)
 
         let accessedSecurityScope = sourceURL.startAccessingSecurityScopedResource()
         defer {
@@ -137,6 +446,7 @@ public final class LibraryStore: ObservableObject {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let author = (rawAuthor?.isEmpty == false) ? rawAuthor : nil
 
+        let now = Date()
         let book = Book(
             id: id,
             title: title,
@@ -147,8 +457,9 @@ public final class LibraryStore: ObservableObject {
             lastPageIndex: 0,
             lastSentenceIndex: 0,
             bookmarks: [],
-            addedAt: Date(),
-            lastOpenedAt: Date()
+            addedAt: now,
+            lastOpenedAt: now,
+            updatedAt: now
         )
 
         saveThumbnail(for: document, bookID: id)
@@ -177,6 +488,7 @@ public final class LibraryStore: ObservableObject {
 
     public func deleteBook(_ book: Book) {
         books.removeAll { $0.id == book.id }
+        deletedBookTimestamps[book.id] = Date()
         if selectedBookID == book.id {
             selectedBookID = books.first?.id
         }
@@ -198,9 +510,11 @@ public final class LibraryStore: ObservableObject {
             return
         }
 
+        let now = Date()
         books[index].lastPageIndex = clampedPage
         books[index].lastSentenceIndex = clampedSentence
-        books[index].lastOpenedAt = Date()
+        books[index].lastOpenedAt = now
+        books[index].updatedAt = now
         saveLibrary()
     }
 
@@ -215,6 +529,7 @@ public final class LibraryStore: ObservableObject {
 
         if let existingIndex = books[index].bookmarks.firstIndex(where: { $0.pageIndex == pageIndex }) {
             books[index].bookmarks.remove(at: existingIndex)
+            books[index].updatedAt = Date()
             saveLibrary()
             return false
         } else {
@@ -225,6 +540,7 @@ public final class LibraryStore: ObservableObject {
             )
             books[index].bookmarks.append(bookmark)
             books[index].bookmarks.sort { $0.pageIndex < $1.pageIndex }
+            books[index].updatedAt = Date()
             saveLibrary()
             return true
         }
@@ -247,56 +563,291 @@ public final class LibraryStore: ObservableObject {
             books[index].bookmarks.append(bookmark)
             books[index].bookmarks.sort { $0.pageIndex < $1.pageIndex }
         }
+        books[index].updatedAt = Date()
         saveLibrary()
     }
 
     public func deleteBookmark(_ bookmarkID: UUID, from bookID: UUID) {
         guard let index = books.firstIndex(where: { $0.id == bookID }) else { return }
         books[index].bookmarks.removeAll { $0.id == bookmarkID }
+        books[index].updatedAt = Date()
         saveLibrary()
     }
 
     public func loadThumbnailImage(for book: Book) -> PlatformImage? {
         let url = thumbnailURL(for: book)
+        triggerUbiquitousDownloadIfNeeded(at: url)
         guard fileManager.fileExists(atPath: url.path) else { return nil }
         return PlatformImage(contentsOfFile: url.path)
     }
 
-    private func ensureDirectoriesExist() {
-        try? fileManager.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
-        try? fileManager.createDirectory(at: booksDirectory, withIntermediateDirectories: true)
-        try? fileManager.createDirectory(at: thumbnailsDirectory, withIntermediateDirectories: true)
+    private func ensureDirectoriesExist(in root: URL) {
+        let booksDir = root.appendingPathComponent("Books", isDirectory: true)
+        let thumbsDir = root.appendingPathComponent("Thumbnails", isDirectory: true)
+        try? fileManager.createDirectory(at: root, withIntermediateDirectories: true)
+        try? fileManager.createDirectory(at: booksDir, withIntermediateDirectories: true)
+        try? fileManager.createDirectory(at: thumbsDir, withIntermediateDirectories: true)
+    }
+
+    private func restoreSyncFolderBookmark() {
+        if let data = userDefaults.data(forKey: Keys.syncFolderBookmark) {
+            var isStale = false
+            do {
+                #if os(macOS)
+                let resolved = try URL(
+                    resolvingBookmarkData: data,
+                    options: [.withSecurityScope],
+                    relativeTo: nil,
+                    bookmarkDataIsStale: &isStale
+                )
+                #else
+                let resolved = try URL(
+                    resolvingBookmarkData: data,
+                    options: [],
+                    relativeTo: nil,
+                    bookmarkDataIsStale: &isStale
+                )
+                #endif
+
+                let granted = resolved.startAccessingSecurityScopedResource()
+                if fileManager.fileExists(atPath: resolved.path) {
+                    accessedSyncFolderURL = granted ? resolved : nil
+                    syncFolderURL = resolved
+                    syncFolderName = resolved.lastPathComponent
+                    if isStale {
+                        saveSyncFolderBookmark(for: resolved)
+                    }
+                    return
+                } else if granted {
+                    resolved.stopAccessingSecurityScopedResource()
+                }
+            } catch {
+                syncStatusMessage = "Please re-select your sync folder."
+            }
+        }
+
+        // Non-sandboxed fallback path (used by CLI tests and local dev runs).
+        if let savedPath = userDefaults.string(forKey: Keys.syncFolderPath),
+           fileManager.fileExists(atPath: savedPath) {
+            let resolved = URL(fileURLWithPath: savedPath, isDirectory: true)
+            syncFolderURL = resolved
+            syncFolderName = resolved.lastPathComponent
+        }
+    }
+
+    private func saveSyncFolderBookmark(for url: URL) {
+        userDefaults.set(url.path, forKey: Keys.syncFolderPath)
+        do {
+            #if os(macOS)
+            let data = try url.bookmarkData(
+                options: [.withSecurityScope],
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            )
+            #else
+            let data = try url.bookmarkData(
+                options: [],
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            )
+            #endif
+            userDefaults.set(data, forKey: Keys.syncFolderBookmark)
+        } catch {
+            // Keep path fallback if bookmark creation isn't supported for this directory.
+        }
+    }
+
+    private func triggerUbiquitousDownloadIfNeeded(at url: URL) {
+        if let values = try? url.resourceValues(forKeys: [.isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey]),
+           values.isUbiquitousItem == true,
+           values.ubiquitousItemDownloadingStatus != .current {
+            try? fileManager.startDownloadingUbiquitousItem(at: url)
+        } else if !fileManager.fileExists(atPath: url.path) {
+            // iCloud placeholders (.filename.icloud) are hydrated by requesting the logical filename.
+            let placeholder = url.deletingLastPathComponent()
+                .appendingPathComponent(".\(url.lastPathComponent).icloud")
+            if fileManager.fileExists(atPath: placeholder.path) {
+                try? fileManager.startDownloadingUbiquitousItem(at: url)
+            }
+        }
     }
 
     private func loadLibrary() {
+        triggerUbiquitousDownloadIfNeeded(at: libraryFileURL)
+        triggerUbiquitousDownloadIfNeeded(at: deletedBooksFileURL)
+        deletedBookTimestamps = readTombstones(from: deletedBooksFileURL)
+
         guard fileManager.fileExists(atPath: libraryFileURL.path) else {
             books = []
+            selectedBookID = nil
             return
         }
 
-        do {
-            let data = try Data(contentsOf: libraryFileURL)
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-            books = try decoder.decode([Book].self, from: data)
+        if let loaded = readBooks(from: libraryFileURL) {
+            books = loaded.filter { book in
+                if let deletedAt = deletedBookTimestamps[book.id], deletedAt >= book.addedAt {
+                    return false
+                }
+                return true
+            }
             selectedBookID = books.first?.id
-        } catch {
+            if isSyncEnabled {
+                lastSyncedAt = Date()
+                for book in books {
+                    triggerUbiquitousDownloadIfNeeded(at: thumbnailURL(for: book))
+                }
+            }
+        } else {
             books = []
-            lastErrorMessage = "Could not load saved library: \(error.localizedDescription)"
+            selectedBookID = nil
         }
     }
 
     private func saveLibrary() {
-        ensureDirectoriesExist()
+        ensureDirectoriesExist(in: storageDirectory)
+        if isSyncEnabled {
+            // Merge with any remote updates written by other devices before persisting.
+            let remoteBooks = readBooks(from: libraryFileURL) ?? []
+            let remoteTombstones = readTombstones(from: deletedBooksFileURL)
+            deletedBookTimestamps = Self.mergeTombstones(deletedBookTimestamps, remoteTombstones)
+            books = Self.mergeLibraries(
+                local: books,
+                remote: remoteBooks,
+                tombstones: deletedBookTimestamps
+            )
+            if let currentSelected = selectedBookID, !books.contains(where: { $0.id == currentSelected }) {
+                selectedBookID = books.first?.id
+            }
+        }
+
+        writeBooks(books, to: libraryFileURL)
+        if !deletedBookTimestamps.isEmpty || fileManager.fileExists(atPath: deletedBooksFileURL.path) {
+            writeTombstones(deletedBookTimestamps, to: deletedBooksFileURL)
+        }
+        if isSyncEnabled {
+            lastSyncedAt = Date()
+        }
+    }
+
+    private func readBooks(from url: URL) -> [Book]? {
+        guard fileManager.fileExists(atPath: url.path) else { return nil }
+        var readData: Data?
+        var coordinatorError: NSError?
+        var readError: Error?
+
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(readingItemAt: url, options: [], error: &coordinatorError) { coordinatedURL in
+            do {
+                readData = try Data(contentsOf: coordinatedURL)
+            } catch {
+                readError = error
+            }
+        }
+
+        guard let data = readData else {
+            if let err = readError ?? coordinatorError {
+                lastErrorMessage = "Could not load saved library: \(err.localizedDescription)"
+            }
+            return nil
+        }
+
         do {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            encoder.dateEncodingStrategy = .iso8601
-            let data = try encoder.encode(books)
-            try data.write(to: libraryFileURL, options: .atomic)
+            return try Self.makeJSONDecoder().decode([Book].self, from: data)
+        } catch {
+            lastErrorMessage = "Could not load saved library: \(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    private func writeBooks(_ list: [Book], to url: URL) {
+        do {
+            let data = try Self.makeJSONEncoder().encode(list)
+
+            var coordinatorError: NSError?
+            var writeError: Error?
+            let coordinator = NSFileCoordinator(filePresenter: nil)
+            coordinator.coordinate(writingItemAt: url, options: [.forReplacing], error: &coordinatorError) { coordinatedURL in
+                do {
+                    try data.write(to: coordinatedURL, options: .atomic)
+                } catch {
+                    writeError = error
+                }
+            }
+            if let err = writeError ?? coordinatorError {
+                throw err
+            }
         } catch {
             lastErrorMessage = "Could not save library: \(error.localizedDescription)"
         }
+    }
+
+    private func readTombstones(from url: URL) -> [UUID: Date] {
+        guard fileManager.fileExists(atPath: url.path) else { return [:] }
+        var readData: Data?
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(readingItemAt: url, options: [], error: nil) { coordinatedURL in
+            readData = try? Data(contentsOf: coordinatedURL)
+        }
+        guard let data = readData else { return [:] }
+        guard let raw = try? Self.makeJSONDecoder().decode([String: Date].self, from: data) else { return [:] }
+        var result: [UUID: Date] = [:]
+        for (key, value) in raw {
+            if let uuid = UUID(uuidString: key) {
+                result[uuid] = value
+            }
+        }
+        return result
+    }
+
+    private func writeTombstones(_ tombstones: [UUID: Date], to url: URL) {
+        var raw: [String: Date] = [:]
+        for (id, date) in tombstones {
+            raw[id.uuidString] = date
+        }
+        guard let data = try? Self.makeJSONEncoder().encode(raw) else { return }
+
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(writingItemAt: url, options: [.forReplacing], error: nil) { coordinatedURL in
+            try? data.write(to: coordinatedURL, options: .atomic)
+        }
+    }
+
+    private static func makeJSONEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .custom { date, encoder in
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            var container = encoder.singleValueContainer()
+            try container.encode(formatter.string(from: date))
+        }
+        return encoder
+    }
+
+    private static func makeJSONDecoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let container = try decoder.singleValueContainer()
+            let string = try container.decode(String.self)
+
+            let fractional = ISO8601DateFormatter()
+            fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let date = fractional.date(from: string) {
+                return date
+            }
+
+            let standard = ISO8601DateFormatter()
+            standard.formatOptions = [.withInternetDateTime]
+            if let date = standard.date(from: string) {
+                return date
+            }
+
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Invalid ISO8601 date: \(string)"
+            )
+        }
+        return decoder
     }
 
     private func saveThumbnail(for document: PDFDocument, bookID: UUID) {

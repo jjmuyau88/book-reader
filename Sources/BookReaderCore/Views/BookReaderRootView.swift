@@ -7,6 +7,7 @@ public struct BookReaderRootView: View {
 
     @ViewState private var showingFileImporter = false
     @ViewState private var isDropTargeted = false
+    @Environment(\.scenePhase) private var scenePhase
 
     public init(
         libraryStore: LibraryStore,
@@ -85,6 +86,11 @@ public struct BookReaderRootView: View {
         .onOpenURL { url in
             if url.pathExtension.lowercased() == "pdf" {
                 libraryStore.importPDFs(from: [url])
+            }
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active {
+                libraryStore.refreshFromSyncFolder()
             }
         }
     }

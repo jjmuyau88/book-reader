@@ -13,6 +13,17 @@ public struct SpeechControlBarView: View {
     @ViewState private var showingSpeedPopover = false
     @ViewState private var showingVoicePopover = false
     @ViewState private var showingStartPickerPopover = false
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
+
+    private var isCompactWidth: Bool {
+        #if os(iOS)
+        return horizontalSizeClass == .compact
+        #else
+        return false
+        #endif
+    }
 
     public init(
         speechController: SpeechController,
@@ -78,51 +89,76 @@ public struct SpeechControlBarView: View {
                 Divider()
             }
 
-            HStack(spacing: 12) {
-                playbackControls
-
-                Divider()
-                    .frame(height: 24)
-
-                startFromButton
-
-                if let selection = selectedTextLocation {
-                    Button {
-                        isPickingStartPoint = false
-                        speechController.play(fromPage: selection.pageIndex, utf16Offset: selection.utf16Offset)
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "play.fill")
-                                .font(.caption2)
-                            Text("Read Selection")
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(1)
+            if isCompactWidth {
+                VStack(spacing: 8) {
+                    HStack(spacing: 10) {
+                        playbackControls
+                        Spacer(minLength: 6)
+                        if let selection = selectedTextLocation {
+                            readSelectionButton(selection: selection)
                         }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(theme.accentColor, in: Capsule())
-                        .foregroundStyle(Color.white)
+                        startFromButton
                     }
-                    .buttonStyle(.plain)
-                    .help("Start reading from: \"\(selection.previewText)\"")
+
+                    HStack(spacing: 10) {
+                        speedControls
+                        Spacer(minLength: 6)
+                        voiceButton
+                    }
                 }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+            } else {
+                HStack(spacing: 12) {
+                    playbackControls
 
-                Divider()
-                    .frame(height: 24)
+                    Divider()
+                        .frame(height: 24)
 
-                speedControls
+                    startFromButton
 
-                Spacer(minLength: 8)
+                    if let selection = selectedTextLocation {
+                        readSelectionButton(selection: selection)
+                    }
 
-                voiceButton
+                    Divider()
+                        .frame(height: 24)
+
+                    speedControls
+
+                    Spacer(minLength: 8)
+
+                    voiceButton
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
         }
         .background(theme.chromeBackgroundColor)
         .overlay(alignment: .top) {
             Divider()
         }
+    }
+
+    private func readSelectionButton(selection: PDFTextSelectionLocation) -> some View {
+        Button {
+            isPickingStartPoint = false
+            speechController.play(fromPage: selection.pageIndex, utf16Offset: selection.utf16Offset)
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "play.fill")
+                    .font(.caption2)
+                Text("Read Selection")
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(theme.accentColor, in: Capsule())
+            .foregroundStyle(Color.white)
+        }
+        .buttonStyle(.plain)
+        .help("Start reading from: \"\(selection.previewText)\"")
     }
 
     private func liveCaptionStrip(sentence: SpeechSentence) -> some View {
@@ -420,7 +456,12 @@ private struct SpeedPopoverView: View {
             }
         }
         .padding(16)
+        #if os(macOS)
         .frame(width: 280)
+        #else
+        .frame(minWidth: 260, idealWidth: 300, maxWidth: .infinity)
+        .presentationDetents([.fraction(0.35), .medium])
+        #endif
     }
 }
 
@@ -555,7 +596,12 @@ private struct StartFromPopoverView: View {
             }
         }
         .padding(14)
+        #if os(macOS)
         .frame(width: 340)
+        #else
+        .frame(minWidth: 280, idealWidth: 340, maxWidth: .infinity)
+        .presentationDetents([.medium, .large])
+        #endif
     }
 }
 
@@ -726,7 +772,12 @@ private struct VoicePickerPopoverView: View {
             }
         }
         .padding(14)
+        #if os(macOS)
         .frame(width: 330)
+        #else
+        .frame(minWidth: 280, idealWidth: 340, maxWidth: .infinity)
+        .presentationDetents([.medium, .large])
+        #endif
     }
 }
 

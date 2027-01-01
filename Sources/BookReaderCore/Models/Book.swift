@@ -39,6 +39,7 @@ public struct Book: Identifiable, Codable, Hashable, Sendable {
     public var bookmarks: [BookBookmark]
     public let addedAt: Date
     public var lastOpenedAt: Date?
+    public var updatedAt: Date
 
     public init(
         id: UUID = UUID(),
@@ -51,7 +52,8 @@ public struct Book: Identifiable, Codable, Hashable, Sendable {
         lastSentenceIndex: Int = 0,
         bookmarks: [BookBookmark] = [],
         addedAt: Date = Date(),
-        lastOpenedAt: Date? = nil
+        lastOpenedAt: Date? = nil,
+        updatedAt: Date? = nil
     ) {
         self.id = id
         self.title = title
@@ -64,6 +66,29 @@ public struct Book: Identifiable, Codable, Hashable, Sendable {
         self.bookmarks = bookmarks
         self.addedAt = addedAt
         self.lastOpenedAt = lastOpenedAt
+        self.updatedAt = updatedAt ?? lastOpenedAt ?? addedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, author, storedFileName, originalFileName, pageCount
+        case lastPageIndex, lastSentenceIndex, bookmarks, addedAt, lastOpenedAt, updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(UUID.self, forKey: .id)
+        self.title = try c.decode(String.self, forKey: .title)
+        self.author = try c.decodeIfPresent(String.self, forKey: .author)
+        self.storedFileName = try c.decode(String.self, forKey: .storedFileName)
+        self.originalFileName = try c.decode(String.self, forKey: .originalFileName)
+        self.pageCount = max(try c.decode(Int.self, forKey: .pageCount), 0)
+        let rawPage = try c.decode(Int.self, forKey: .lastPageIndex)
+        self.lastPageIndex = max(0, min(rawPage, max(self.pageCount - 1, 0)))
+        self.lastSentenceIndex = max(0, try c.decode(Int.self, forKey: .lastSentenceIndex))
+        self.bookmarks = try c.decode([BookBookmark].self, forKey: .bookmarks)
+        self.addedAt = try c.decode(Date.self, forKey: .addedAt)
+        self.lastOpenedAt = try c.decodeIfPresent(Date.self, forKey: .lastOpenedAt)
+        self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? self.lastOpenedAt ?? self.addedAt
     }
 
     public var progress: Double {
