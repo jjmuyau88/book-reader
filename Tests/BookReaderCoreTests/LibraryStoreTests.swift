@@ -234,4 +234,106 @@ struct LibraryStoreTests {
         #expect(FileManager.default.fileExists(atPath: deviceA.pdfURL(for: book2).path))
         #expect(deviceA.pdfURL(for: book2).path.hasPrefix(deviceAEnv.tempDir.standardizedFileURL.path))
     }
+
+    @Test("Creates, renames, deletes folders, filters books, and keeps books when deleting a folder")
+    func foldersAndFiltering() throws {
+        let env = makeTestEnvironment()
+        defer {
+            env.defaults.removePersistentDomain(forName: env.suiteName)
+            try? FileManager.default.removeItem(at: env.tempDir)
+        }
+
+        let pdf1 = try TestPDFGenerator.makeSamplePDF(pages: ["Page 1"], title: "Dune", author: "Frank Herbert")
+        let pdf2 = try TestPDFGenerator.makeSamplePDF(pages: ["Page 1"], title: "Swift Programming", author: "Apple")
+        let pdf3 = try TestPDFGenerator.makeSamplePDF(pages: ["Page 1"], title: "Notes", author: "Me")
+        defer {
+            try? FileManager.default.removeItem(at: pdf1)
+            try? FileManager.default.removeItem(at: pdf2)
+            try? FileManager.default.removeItem(at: pdf3)
+        }
+
+        let store = LibraryStore(storageDirectory: env.tempDir, userDefaults: env.defaults)
+        let sciFi = try #require(store.createFolder(named: "  Sci-Fi  "))
+        let tech = try #require(store.createFolder(named: "Tech"))
+        #expect(sciFi.name == "Sci-Fi")
+        // Duplicate case-insensitive name returns existing folder without creating a second one.
+        #expect(store.createFolder(named: "sci-fi")?.id == sciFi.id)
+        #expect(store.folders.count == 2)
+
+        let book1 = try store.importPDF(from: pdf1, folderID: sciFi.id)
+        let book2 = try store.importPDF(from: pdf2)
+        let book3 = try store.importPDF(from: pdf3)
+        store.moveBook(book2.id, toFolder: tech.id)
+
+        #expect(store.bookCount(for: .all) == 3)
+        #expect(store.bookCount(for: .folder(sciFi.id)) == 1)
+        #expect(store.bookCount(for: .folder(tech.id)) == 1)
+        #expect(store.bookCount(for: .unfiled) == 1)
+
+        #expect(store.filteredBooks(folderFilter: .all).count == 3)
+        #expect(store.filteredBooks(folderFilter: .folder(sciFi.id)).map(\.id) == [book1.id])
+        #expect(store.filteredBooks(folderFilter: .folder(tech.id)).map(\.id) == [book2.id])
+        #expect(store.filteredBooks(folderFilter: .unfiled).map(\.id) == [book3.id])
+        #expect(store.filteredBooks(searchText: "Herbert", folderFilter: .folder(sciFi.id)).map(\.id) == [book1.id])
+        #expect(store.filteredBooks(searchText: "Herbert", folderFilter: .folder(tech.id)).isEmpty)
+
+        // Rename persists across reloads.
+        store.renameFolder(sciFi.id, to: "Science Fiction")
+        let reloaded = LibraryStore(storageDirectory: env.tempDir, userDefaults: env.defaults)
+        #expect(reloaded.folderName(for: sciFi.id) == "Science Fiction")
+        #expect(reloaded.filteredBooks(folderFilter: .folder(sciFi.id)).map(\.id) == [book1.id])
+
+        // Deleting a folder preserves its books (as unfiled) and resets active filter to .all.
+        reloaded.selectedFolderFilter = .folder(sciFi.id)
+        reloaded.deleteFolder(sciFi.id)
+        #expect(reloaded.selectedFolderFilter == .all)
+        #expect(reloaded.folders.count == 1)
+        #expect(reloaded.books.count == 3)
+        #expect(reloaded.bookCount(for: .unfiled) == 2)
+    }
+
+    @Test("Syncs folders, book folder assignments, renames, and deletions across two devices")
+    func twoDeviceFolderSync() throws {
+        let deviceAEnv = makeTestEnvironment()
+        let deviceBEnv = makeTestEnvironment()
+        let sharedFolder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("BookReaderFolderSync-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: sharedFolder, withIntermediateDirectories: true)
+        defer {
+            deviceAEnv.defaults.removePersistentDomain(forName: deviceAEnv.suiteName)
+            deviceBEnv.defaults.removePersistentDomain(forName: deviceBEnv.suiteName)
+            try? FileManager.default.removeItem(at: deviceAEnv.tempDir)
+            try? FileManager.default.removeItem(at: deviceBEnv.tempDir)
+            try? FileManager.default.removeItem(at: sharedFolder)
+        }
+
+        let pdf = try TestPDFGenerator.makeSamplePDF(pages: ["Hello"], title: "Synced Novel")
+        defer { try? FileManager.default.removeItem(at: pdf) }
+
+        let deviceA = LibraryStore(storageDirectory: deviceAEnv.tempDir, userDefaults: deviceAEnv.defaults)
+        let fiction = try #require(deviceA.createFolder(named: "Fiction"))
+        let book = try deviceA.importPDF(from: pdf, folderID: fiction.id)
+        try deviceA.setSyncFolder(to: sharedFolder)
+
+        // Device B connects and receives both folder and book assignment.
+        let deviceB = LibraryStore(storageDirectory: deviceBEnv.tempDir, userDefaults: deviceBEnv.defaults)
+        try deviceB.setSyncFolder(to: sharedFolder)
+        #expect(deviceB.folders.map(\.name) == ["Fiction"])
+        #expect(deviceB.books.first?.folderID == fiction.id)
+
+        // Device B renames folder; Device A refreshes and sees the rename.
+        Thread.sleep(forTimeInterval: 0.02)
+        deviceB.renameFolder(fiction.id, to: "Novels")
+        deviceA.refreshFromSyncFolder()
+        #expect(deviceA.folderName(for: fiction.id) == "Novels")
+
+        // Device B deletes the folder; Device A refreshes, folder stays deleted, and book remains intact as unfiled.
+        Thread.sleep(forTimeInterval: 0.02)
+        deviceB.deleteFolder(fiction.id)
+        deviceA.refreshFromSyncFolder()
+        #expect(deviceA.folders.isEmpty)
+        #expect(deviceA.books.count == 1)
+        #expect(deviceA.books.first?.id == book.id)
+        #expect(deviceA.books.first?.folderID == nil)
+    }
 }

@@ -27,9 +27,13 @@
           <label class="primary-btn upload-label" for="pdfFileInput">
             <span>＋ Upload PDF</span>
           </label>
+          <button id="manageFoldersBtn" class="ghost-btn folder-manage-btn" type="button" title="Create or Manage Folders" aria-label="Manage Folders">
+            📁
+          </button>
           <input id="pdfFileInput" type="file" accept="application/pdf,.pdf" multiple hidden />
         </div>
         <input id="librarySearchInput" class="search-input" type="search" placeholder="Filter books…" />
+        <div id="folderFilterBar" class="folder-filter-bar" role="tablist" aria-label="Filter by folder"></div>
       </div>
 
       <div id="bookList" class="book-list"></div>
@@ -275,6 +279,40 @@
           <button id="addBookmarkBtn" class="primary-btn">Save</button>
         </div>
         <div id="bookmarksList" class="outline-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Manage Folders Sheet -->
+  <div id="foldersSheet" class="sheet tall hidden" role="dialog" aria-label="Manage Folders">
+    <div class="sheet-header">
+      <h3>Book Folders</h3>
+      <button class="icon-btn close-sheet">✕</button>
+    </div>
+    <div class="sheet-body scrollable-sheet-body">
+      <div class="inline-row">
+        <input id="newFolderNameInput" class="text-input" type="text" placeholder="New folder name…" />
+        <button id="createFolderBtn" class="primary-btn" type="button">Add</button>
+      </div>
+      <div id="foldersManageList" class="outline-list"></div>
+      <div class="voice-tip">
+        Deleting a folder never deletes your PDFs — books inside stay safe under <strong>All</strong>.
+      </div>
+    </div>
+  </div>
+
+  <!-- Move Book to Folder Sheet -->
+  <div id="moveFolderSheet" class="sheet tall hidden" role="dialog" aria-label="Move Book to Folder">
+    <div class="sheet-header">
+      <h3>Move to Folder</h3>
+      <button class="icon-btn close-sheet">✕</button>
+    </div>
+    <div class="sheet-body scrollable-sheet-body">
+      <div id="moveFolderBookTitle" class="section-caption"></div>
+      <div id="moveFolderList" class="outline-list"></div>
+      <div class="inline-row">
+        <input id="quickNewFolderInput" class="text-input" type="text" placeholder="Create new folder &amp; move…" />
+        <button id="quickCreateMoveBtn" class="primary-btn" type="button">Move</button>
       </div>
     </div>
   </div>

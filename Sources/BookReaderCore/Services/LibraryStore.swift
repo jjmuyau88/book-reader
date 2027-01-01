@@ -28,6 +28,8 @@ public enum LibraryError: LocalizedError {
 @MainActor
 public final class LibraryStore: ObservableObject {
     @Published public private(set) var books: [Book] = []
+    @Published public private(set) var folders: [BookFolder] = []
+    @Published public var selectedFolderFilter: LibraryFolderFilter = .all
     @Published public var selectedBookID: UUID?
     @Published public var theme: ReadingTheme {
         didSet { userDefaults.set(theme.rawValue, forKey: Keys.theme) }
@@ -48,6 +50,7 @@ public final class LibraryStore: ObservableObject {
     private let fileManager: FileManager
     private var accessedSyncFolderURL: URL?
     private var deletedBookTimestamps: [UUID: Date] = [:]
+    private var deletedFolderTimestamps: [UUID: Date] = [:]
 
     public var storageDirectory: URL {
         syncFolderURL ?? localStorageDirectory
@@ -71,6 +74,14 @@ public final class LibraryStore: ObservableObject {
 
     private var deletedBooksFileURL: URL {
         storageDirectory.appendingPathComponent("deleted_books.json", isDirectory: false)
+    }
+
+    private var foldersFileURL: URL {
+        storageDirectory.appendingPathComponent("folders.json", isDirectory: false)
+    }
+
+    private var deletedFoldersFileURL: URL {
+        storageDirectory.appendingPathComponent("deleted_folders.json", isDirectory: false)
     }
 
     private enum Keys {
@@ -187,20 +198,38 @@ public final class LibraryStore: ObservableObject {
         let previousRoot = storageDirectory
         let previousBooks = books
         let previousTombstones = deletedBookTimestamps
+        let previousFolders = folders
+        let previousFolderTombstones = deletedFolderTimestamps
 
         // Read whatever already exists in the chosen sync folder (e.g. synced from another device).
         let remoteLibraryURL = standardized.appendingPathComponent("library.json", isDirectory: false)
         let remoteDeletedURL = standardized.appendingPathComponent("deleted_books.json", isDirectory: false)
+        let remoteFoldersURL = standardized.appendingPathComponent("folders.json", isDirectory: false)
+        let remoteDeletedFoldersURL = standardized.appendingPathComponent("deleted_folders.json", isDirectory: false)
         triggerUbiquitousDownloadIfNeeded(at: remoteLibraryURL)
         triggerUbiquitousDownloadIfNeeded(at: remoteDeletedURL)
+        triggerUbiquitousDownloadIfNeeded(at: remoteFoldersURL)
+        triggerUbiquitousDownloadIfNeeded(at: remoteDeletedFoldersURL)
 
         let remoteBooks = readBooks(from: remoteLibraryURL) ?? []
         let remoteTombstones = readTombstones(from: remoteDeletedURL)
+        let remoteFolders = readFolders(from: remoteFoldersURL) ?? []
+        let remoteFolderTombstones = readTombstones(from: remoteDeletedFoldersURL)
+
+        let mergedFolderTombstones = Self.mergeTombstones(previousFolderTombstones, remoteFolderTombstones)
+        let mergedFolders = Self.mergeFolders(
+            local: previousFolders,
+            remote: remoteFolders,
+            tombstones: mergedFolderTombstones
+        )
         let mergedTombstones = Self.mergeTombstones(previousTombstones, remoteTombstones)
-        let mergedBooks = Self.mergeLibraries(
-            local: previousBooks,
-            remote: remoteBooks,
-            tombstones: mergedTombstones
+        let mergedBooks = Self.sanitizeBookFolders(
+            books: Self.mergeLibraries(
+                local: previousBooks,
+                remote: remoteBooks,
+                tombstones: mergedTombstones
+            ),
+            validFolders: mergedFolders
         )
 
         // Copy any local PDFs & thumbnails into the sync folder so other devices receive them.
@@ -236,7 +265,10 @@ public final class LibraryStore: ObservableObject {
         syncFolderURL = standardized
         syncFolderName = standardized.lastPathComponent
         deletedBookTimestamps = mergedTombstones
+        deletedFolderTimestamps = mergedFolderTombstones
+        folders = mergedFolders
         books = mergedBooks
+        normalizeSelectedFolderFilter()
         if let currentSelected = selectedBookID, !books.contains(where: { $0.id == currentSelected }) {
             selectedBookID = books.first?.id
         } else if selectedBookID == nil {
@@ -245,6 +277,10 @@ public final class LibraryStore: ObservableObject {
 
         writeBooks(books, to: libraryFileURL)
         writeTombstones(deletedBookTimestamps, to: deletedBooksFileURL)
+        writeFolders(folders, to: foldersFileURL)
+        if !deletedFolderTimestamps.isEmpty || fileManager.fileExists(atPath: deletedFoldersFileURL.path) {
+            writeTombstones(deletedFolderTimestamps, to: deletedFoldersFileURL)
+        }
         for book in books {
             triggerUbiquitousDownloadIfNeeded(at: thumbnailURL(for: book))
         }
@@ -279,6 +315,10 @@ public final class LibraryStore: ObservableObject {
             }
             writeBooks(books, to: localStorageDirectory.appendingPathComponent("library.json", isDirectory: false))
             writeTombstones(deletedBookTimestamps, to: localStorageDirectory.appendingPathComponent("deleted_books.json", isDirectory: false))
+            writeFolders(folders, to: localStorageDirectory.appendingPathComponent("folders.json", isDirectory: false))
+            if !deletedFolderTimestamps.isEmpty {
+                writeTombstones(deletedFolderTimestamps, to: localStorageDirectory.appendingPathComponent("deleted_folders.json", isDirectory: false))
+            }
         }
 
         accessedSyncFolderURL?.stopAccessingSecurityScopedResource()
@@ -302,19 +342,36 @@ public final class LibraryStore: ObservableObject {
         ensureDirectoriesExist(in: storageDirectory)
         triggerUbiquitousDownloadIfNeeded(at: libraryFileURL)
         triggerUbiquitousDownloadIfNeeded(at: deletedBooksFileURL)
+        triggerUbiquitousDownloadIfNeeded(at: foldersFileURL)
+        triggerUbiquitousDownloadIfNeeded(at: deletedFoldersFileURL)
 
         let remoteBooks = readBooks(from: libraryFileURL) ?? []
         let remoteTombstones = readTombstones(from: deletedBooksFileURL)
+        let remoteFolders = readFolders(from: foldersFileURL) ?? []
+        let remoteFolderTombstones = readTombstones(from: deletedFoldersFileURL)
+
+        let mergedFolderTombstones = Self.mergeTombstones(deletedFolderTimestamps, remoteFolderTombstones)
+        let mergedFolders = Self.mergeFolders(
+            local: folders,
+            remote: remoteFolders,
+            tombstones: mergedFolderTombstones
+        )
         let mergedTombstones = Self.mergeTombstones(deletedBookTimestamps, remoteTombstones)
-        let mergedBooks = Self.mergeLibraries(
-            local: books,
-            remote: remoteBooks,
-            tombstones: mergedTombstones
+        let mergedBooks = Self.sanitizeBookFolders(
+            books: Self.mergeLibraries(
+                local: books,
+                remote: remoteBooks,
+                tombstones: mergedTombstones
+            ),
+            validFolders: mergedFolders
         )
 
         deletedBookTimestamps = mergedTombstones
+        deletedFolderTimestamps = mergedFolderTombstones
+        folders = mergedFolders
         let previousSelected = selectedBookID
         books = mergedBooks
+        normalizeSelectedFolderFilter()
         if let previousSelected, books.contains(where: { $0.id == previousSelected }) {
             selectedBookID = previousSelected
         } else {
@@ -327,6 +384,12 @@ public final class LibraryStore: ObservableObject {
         if mergedTombstones != remoteTombstones {
             writeTombstones(mergedTombstones, to: deletedBooksFileURL)
         }
+        if mergedFolders != remoteFolders {
+            writeFolders(mergedFolders, to: foldersFileURL)
+        }
+        if mergedFolderTombstones != remoteFolderTombstones {
+            writeTombstones(mergedFolderTombstones, to: deletedFoldersFileURL)
+        }
 
         for book in books {
             triggerUbiquitousDownloadIfNeeded(at: thumbnailURL(for: book))
@@ -334,6 +397,53 @@ public final class LibraryStore: ObservableObject {
 
         lastSyncedAt = Date()
         syncStatusMessage = "Up to date (\(books.count) book\(books.count == 1 ? "" : "s"))"
+    }
+
+    /// Conflict-safe merge of two folder lists (e.g. Mac + iPhone + iPad sharing an iCloud Drive folder).
+    public static func mergeFolders(
+        local: [BookFolder],
+        remote: [BookFolder],
+        tombstones: [UUID: Date]
+    ) -> [BookFolder] {
+        var byID: [UUID: BookFolder] = [:]
+
+        func consider(_ candidate: BookFolder) {
+            if let deletedAt = tombstones[candidate.id], deletedAt >= candidate.createdAt {
+                return
+            }
+            guard let existing = byID[candidate.id] else {
+                byID[candidate.id] = candidate
+                return
+            }
+            let newer = candidate.updatedAt > existing.updatedAt ? candidate : existing
+            let older = candidate.updatedAt > existing.updatedAt ? existing : candidate
+            let trimmedNew = newer.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            byID[candidate.id] = BookFolder(
+                id: newer.id,
+                name: trimmedNew.isEmpty ? older.name : trimmedNew,
+                createdAt: min(existing.createdAt, candidate.createdAt),
+                updatedAt: max(existing.updatedAt, candidate.updatedAt)
+            )
+        }
+
+        for folder in remote { consider(folder) }
+        for folder in local { consider(folder) }
+
+        return byID.values.sorted { lhs, rhs in
+            let cmp = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
+            if cmp != .orderedSame { return cmp == .orderedAscending }
+            return lhs.createdAt < rhs.createdAt
+        }
+    }
+
+    private static func sanitizeBookFolders(books: [Book], validFolders: [BookFolder]) -> [Book] {
+        let validIDs = Set(validFolders.map(\.id))
+        return books.map { book in
+            guard let fid = book.folderID, !validIDs.contains(fid) else { return book }
+            var updated = book
+            updated.folderID = nil
+            return updated
+        }
     }
 
     /// Conflict-safe merge of two libraries (e.g. Mac + iPhone + iPad sharing an iCloud Drive folder).
@@ -380,6 +490,7 @@ public final class LibraryStore: ObservableObject {
             lastPageIndex: newer.lastPageIndex,
             lastSentenceIndex: newer.lastSentenceIndex,
             bookmarks: newer.bookmarks,
+            folderID: newer.folderID,
             addedAt: min(lhs.addedAt, rhs.addedAt),
             lastOpenedAt: maxOptionalDate(lhs.lastOpenedAt, rhs.lastOpenedAt),
             updatedAt: max(lhs.updatedAt, rhs.updatedAt)
@@ -407,8 +518,130 @@ public final class LibraryStore: ObservableObject {
         }
     }
 
+    // MARK: - Folders & Filtering
+
+    public func folder(for id: UUID?) -> BookFolder? {
+        guard let id else { return nil }
+        return folders.first { $0.id == id }
+    }
+
+    public func folderName(for id: UUID?) -> String? {
+        folder(for: id)?.name
+    }
+
+    public func bookCount(for filter: LibraryFolderFilter) -> Int {
+        switch filter {
+        case .all:
+            return books.count
+        case .unfiled:
+            return books.filter { $0.folderID == nil }.count
+        case .folder(let folderID):
+            return books.filter { $0.folderID == folderID }.count
+        }
+    }
+
+    public func filteredBooks(
+        searchText: String = "",
+        folderFilter: LibraryFolderFilter? = nil
+    ) -> [Book] {
+        let activeFilter = folderFilter ?? selectedFolderFilter
+        let folderScoped: [Book]
+        switch activeFilter {
+        case .all:
+            folderScoped = books
+        case .unfiled:
+            folderScoped = books.filter { $0.folderID == nil }
+        case .folder(let folderID):
+            folderScoped = books.filter { $0.folderID == folderID }
+        }
+
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return folderScoped }
+
+        return folderScoped.filter { book in
+            book.title.localizedCaseInsensitiveContains(query)
+                || (book.author?.localizedCaseInsensitiveContains(query) ?? false)
+                || book.originalFileName.localizedCaseInsensitiveContains(query)
+                || (folderName(for: book.folderID)?.localizedCaseInsensitiveContains(query) ?? false)
+        }
+    }
+
     @discardableResult
-    public func importPDF(from sourceURL: URL) throws -> Book {
+    public func createFolder(named rawName: String) -> BookFolder? {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        if let existing = folders.first(where: { $0.name.localizedCaseInsensitiveCompare(trimmed) == .orderedSame }) {
+            return existing
+        }
+
+        let folder = BookFolder(name: trimmed)
+        folders.append(folder)
+        folders.sort { lhs, rhs in
+            let cmp = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
+            if cmp != .orderedSame { return cmp == .orderedAscending }
+            return lhs.createdAt < rhs.createdAt
+        }
+        saveLibrary()
+        return folder
+    }
+
+    public func renameFolder(_ folderID: UUID, to rawName: String) {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let index = folders.firstIndex(where: { $0.id == folderID }) else {
+            return
+        }
+        if folders.contains(where: { $0.id != folderID && $0.name.localizedCaseInsensitiveCompare(trimmed) == .orderedSame }) {
+            return
+        }
+        folders[index].name = trimmed
+        folders[index].updatedAt = Date()
+        folders.sort { lhs, rhs in
+            let cmp = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
+            if cmp != .orderedSame { return cmp == .orderedAscending }
+            return lhs.createdAt < rhs.createdAt
+        }
+        saveLibrary()
+    }
+
+    public func deleteFolder(_ folderID: UUID) {
+        guard folders.contains(where: { $0.id == folderID }) else { return }
+        let now = Date()
+        folders.removeAll { $0.id == folderID }
+        deletedFolderTimestamps[folderID] = now
+
+        for idx in books.indices where books[idx].folderID == folderID {
+            books[idx].folderID = nil
+            books[idx].updatedAt = now
+        }
+
+        if selectedFolderFilter == .folder(folderID) {
+            selectedFolderFilter = .all
+        }
+        saveLibrary()
+    }
+
+    public func moveBook(_ bookID: UUID, toFolder folderID: UUID?) {
+        guard let index = books.firstIndex(where: { $0.id == bookID }) else { return }
+        if let folderID, !folders.contains(where: { $0.id == folderID }) {
+            return
+        }
+        guard books[index].folderID != folderID else { return }
+        books[index].folderID = folderID
+        books[index].updatedAt = Date()
+        saveLibrary()
+    }
+
+    private func normalizeSelectedFolderFilter() {
+        if case .folder(let folderID) = selectedFolderFilter,
+           !folders.contains(where: { $0.id == folderID }) {
+            selectedFolderFilter = .all
+        }
+    }
+
+    @discardableResult
+    public func importPDF(from sourceURL: URL, folderID: UUID? = nil) throws -> Book {
         ensureDirectoriesExist(in: storageDirectory)
 
         let accessedSecurityScope = sourceURL.startAccessingSecurityScopedResource()
@@ -446,6 +679,13 @@ public final class LibraryStore: ObservableObject {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let author = (rawAuthor?.isEmpty == false) ? rawAuthor : nil
 
+        let resolvedFolderID: UUID?
+        if let folderID, folders.contains(where: { $0.id == folderID }) {
+            resolvedFolderID = folderID
+        } else {
+            resolvedFolderID = nil
+        }
+
         let now = Date()
         let book = Book(
             id: id,
@@ -457,6 +697,7 @@ public final class LibraryStore: ObservableObject {
             lastPageIndex: 0,
             lastSentenceIndex: 0,
             bookmarks: [],
+            folderID: resolvedFolderID,
             addedAt: now,
             lastOpenedAt: now,
             updatedAt: now
@@ -470,11 +711,11 @@ public final class LibraryStore: ObservableObject {
         return book
     }
 
-    public func importPDFs(from urls: [URL]) {
+    public func importPDFs(from urls: [URL], folderID: UUID? = nil) {
         var firstError: String?
         for url in urls {
             do {
-                _ = try importPDF(from: url)
+                _ = try importPDF(from: url, folderID: folderID)
             } catch {
                 if firstError == nil {
                     firstError = error.localizedDescription
@@ -675,7 +916,17 @@ public final class LibraryStore: ObservableObject {
     private func loadLibrary() {
         triggerUbiquitousDownloadIfNeeded(at: libraryFileURL)
         triggerUbiquitousDownloadIfNeeded(at: deletedBooksFileURL)
+        triggerUbiquitousDownloadIfNeeded(at: foldersFileURL)
+        triggerUbiquitousDownloadIfNeeded(at: deletedFoldersFileURL)
         deletedBookTimestamps = readTombstones(from: deletedBooksFileURL)
+        deletedFolderTimestamps = readTombstones(from: deletedFoldersFileURL)
+
+        if let loadedFolders = readFolders(from: foldersFileURL) {
+            folders = Self.mergeFolders(local: loadedFolders, remote: [], tombstones: deletedFolderTimestamps)
+        } else {
+            folders = []
+        }
+        normalizeSelectedFolderFilter()
 
         guard fileManager.fileExists(atPath: libraryFileURL.path) else {
             books = []
@@ -684,12 +935,13 @@ public final class LibraryStore: ObservableObject {
         }
 
         if let loaded = readBooks(from: libraryFileURL) {
-            books = loaded.filter { book in
+            let liveBooks = loaded.filter { book in
                 if let deletedAt = deletedBookTimestamps[book.id], deletedAt >= book.addedAt {
                     return false
                 }
                 return true
             }
+            books = Self.sanitizeBookFolders(books: liveBooks, validFolders: folders)
             selectedBookID = books.first?.id
             if isSyncEnabled {
                 lastSyncedAt = Date()
@@ -709,12 +961,25 @@ public final class LibraryStore: ObservableObject {
             // Merge with any remote updates written by other devices before persisting.
             let remoteBooks = readBooks(from: libraryFileURL) ?? []
             let remoteTombstones = readTombstones(from: deletedBooksFileURL)
-            deletedBookTimestamps = Self.mergeTombstones(deletedBookTimestamps, remoteTombstones)
-            books = Self.mergeLibraries(
-                local: books,
-                remote: remoteBooks,
-                tombstones: deletedBookTimestamps
+            let remoteFolders = readFolders(from: foldersFileURL) ?? []
+            let remoteFolderTombstones = readTombstones(from: deletedFoldersFileURL)
+
+            deletedFolderTimestamps = Self.mergeTombstones(deletedFolderTimestamps, remoteFolderTombstones)
+            folders = Self.mergeFolders(
+                local: folders,
+                remote: remoteFolders,
+                tombstones: deletedFolderTimestamps
             )
+            deletedBookTimestamps = Self.mergeTombstones(deletedBookTimestamps, remoteTombstones)
+            books = Self.sanitizeBookFolders(
+                books: Self.mergeLibraries(
+                    local: books,
+                    remote: remoteBooks,
+                    tombstones: deletedBookTimestamps
+                ),
+                validFolders: folders
+            )
+            normalizeSelectedFolderFilter()
             if let currentSelected = selectedBookID, !books.contains(where: { $0.id == currentSelected }) {
                 selectedBookID = books.first?.id
             }
@@ -724,8 +989,33 @@ public final class LibraryStore: ObservableObject {
         if !deletedBookTimestamps.isEmpty || fileManager.fileExists(atPath: deletedBooksFileURL.path) {
             writeTombstones(deletedBookTimestamps, to: deletedBooksFileURL)
         }
+        if !folders.isEmpty || fileManager.fileExists(atPath: foldersFileURL.path) {
+            writeFolders(folders, to: foldersFileURL)
+        }
+        if !deletedFolderTimestamps.isEmpty || fileManager.fileExists(atPath: deletedFoldersFileURL.path) {
+            writeTombstones(deletedFolderTimestamps, to: deletedFoldersFileURL)
+        }
         if isSyncEnabled {
             lastSyncedAt = Date()
+        }
+    }
+
+    private func readFolders(from url: URL) -> [BookFolder]? {
+        guard fileManager.fileExists(atPath: url.path) else { return nil }
+        var readData: Data?
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(readingItemAt: url, options: [], error: nil) { coordinatedURL in
+            readData = try? Data(contentsOf: coordinatedURL)
+        }
+        guard let data = readData else { return nil }
+        return try? Self.makeJSONDecoder().decode([BookFolder].self, from: data)
+    }
+
+    private func writeFolders(_ list: [BookFolder], to url: URL) {
+        guard let data = try? Self.makeJSONEncoder().encode(list) else { return }
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(writingItemAt: url, options: [.forReplacing], error: nil) { coordinatedURL in
+            try? data.write(to: coordinatedURL, options: .atomic)
         }
     }
 

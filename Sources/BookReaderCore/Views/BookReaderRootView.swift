@@ -43,7 +43,7 @@ public struct BookReaderRootView: View {
         ) { result in
             switch result {
             case .success(let urls):
-                libraryStore.importPDFs(from: urls)
+                libraryStore.importPDFs(from: urls, folderID: libraryStore.selectedFolderFilter.folderID)
             case .failure(let error):
                 libraryStore.lastErrorMessage = error.localizedDescription
             }
@@ -148,7 +148,7 @@ public struct BookReaderRootView: View {
                         return
                     }
                     Task { @MainActor in
-                        libraryStore.importPDFs(from: [fileURL])
+                        libraryStore.importPDFs(from: [fileURL], folderID: libraryStore.selectedFolderFilter.folderID)
                     }
                 }
             }

@@ -91,8 +91,28 @@ const NOVELTY_VOICE_NAMES = new Set([
   "grandpa", "reed", "rocko", "sandy", "shelley"
 ]);
 
+function loadStoredFolders() {
+  try {
+    const raw = JSON.parse(localStorage.getItem("br.folders") || "[]");
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter((f) => f && typeof f.id === "string" && typeof f.name === "string" && f.name.trim())
+      .map((f) => ({ id: f.id, name: f.name.trim(), createdAt: f.createdAt || Date.now() }))
+      .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+  } catch {
+    return [];
+  }
+}
+
+function saveStoredFolders(folders) {
+  localStorage.setItem("br.folders", JSON.stringify(folders));
+}
+
 const state = {
   books: [],
+  folders: loadStoredFolders(),
+  selectedFolderFilter: "all", // "all" | "unfiled" | <folderId>
+  movingBookId: null,
   selectedBookId: null,
   pdfDoc: null,
   pageCount: 0,
@@ -146,7 +166,9 @@ const els = {
   toggleSidebarBtn: document.getElementById("toggleSidebarBtn"),
   closeSidebarBtn: document.getElementById("closeSidebarBtn"),
   pdfFileInput: document.getElementById("pdfFileInput"),
+  manageFoldersBtn: document.getElementById("manageFoldersBtn"),
   librarySearchInput: document.getElementById("librarySearchInput"),
+  folderFilterBar: document.getElementById("folderFilterBar"),
   bookList: document.getElementById("bookList"),
   bookTitleHeader: document.getElementById("bookTitleHeader"),
   readerToolbarControls: document.getElementById("readerToolbarControls"),
@@ -232,6 +254,17 @@ const els = {
   bookmarkNoteInput: document.getElementById("bookmarkNoteInput"),
   addBookmarkBtn: document.getElementById("addBookmarkBtn"),
   bookmarksList: document.getElementById("bookmarksList"),
+
+  foldersSheet: document.getElementById("foldersSheet"),
+  newFolderNameInput: document.getElementById("newFolderNameInput"),
+  createFolderBtn: document.getElementById("createFolderBtn"),
+  foldersManageList: document.getElementById("foldersManageList"),
+
+  moveFolderSheet: document.getElementById("moveFolderSheet"),
+  moveFolderBookTitle: document.getElementById("moveFolderBookTitle"),
+  moveFolderList: document.getElementById("moveFolderList"),
+  quickNewFolderInput: document.getElementById("quickNewFolderInput"),
+  quickCreateMoveBtn: document.getElementById("quickCreateMoveBtn"),
 
   installGuideBtn: document.getElementById("installGuideBtn"),
   installSheet: document.getElementById("installSheet"),
@@ -321,11 +354,258 @@ function setSidebarOpen(open) {
 }
 
 // ============================================================
-// Library Management
+// Library & Folder Management
 // ============================================================
+
+function makeId() {
+  return typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+function getFolderById(folderId) {
+  if (!folderId) return null;
+  return state.folders.find((f) => f.id === folderId) || null;
+}
+
+function getFolderName(folderId) {
+  return getFolderById(folderId)?.name || null;
+}
+
+function getActiveFolderIdForImport() {
+  if (state.selectedFolderFilter === "all" || state.selectedFolderFilter === "unfiled") {
+    return null;
+  }
+  return getFolderById(state.selectedFolderFilter) ? state.selectedFolderFilter : null;
+}
+
+function getBookCountForFilter(filter) {
+  if (filter === "all") return state.books.length;
+  if (filter === "unfiled") return state.books.filter((b) => !b.folderId).length;
+  return state.books.filter((b) => b.folderId === filter).length;
+}
+
+function createFolder(rawName) {
+  const name = (rawName || "").trim();
+  if (!name) return null;
+  const existing = state.folders.find((f) => f.name.toLowerCase() === name.toLowerCase());
+  if (existing) return existing;
+
+  const folder = { id: makeId(), name, createdAt: Date.now() };
+  state.folders.push(folder);
+  state.folders.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+  saveStoredFolders(state.folders);
+  renderFolderFilterBar();
+  renderFoldersManageList();
+  return folder;
+}
+
+function renameFolder(folderId, rawName) {
+  const name = (rawName || "").trim();
+  if (!name) return;
+  const target = getFolderById(folderId);
+  if (!target) return;
+  if (state.folders.some((f) => f.id !== folderId && f.name.toLowerCase() === name.toLowerCase())) {
+    alert(`A folder named "${name}" already exists.`);
+    return;
+  }
+  target.name = name;
+  state.folders.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+  saveStoredFolders(state.folders);
+  renderLibraryList();
+  renderFoldersManageList();
+}
+
+async function deleteFolder(folderId) {
+  const target = getFolderById(folderId);
+  if (!target) return;
+  if (!confirm(`Delete folder "${target.name}"? Your PDF books inside will stay safe under All.`)) {
+    return;
+  }
+  state.folders = state.folders.filter((f) => f.id !== folderId);
+  saveStoredFolders(state.folders);
+
+  for (const book of state.books) {
+    if (book.folderId === folderId) {
+      book.folderId = null;
+      await dbSaveBook(book);
+    }
+  }
+
+  if (state.selectedFolderFilter === folderId) {
+    state.selectedFolderFilter = "all";
+  }
+  renderLibraryList();
+  renderFoldersManageList();
+}
+
+async function moveBookToFolder(bookId, folderId) {
+  const book = state.books.find((b) => b.id === bookId);
+  if (!book) return;
+  const validFolderId = folderId && getFolderById(folderId) ? folderId : null;
+  if ((book.folderId || null) === validFolderId) return;
+  book.folderId = validFolderId;
+  await dbSaveBook(book);
+  renderLibraryList();
+}
+
+function renderFolderFilterBar() {
+  if (!els.folderFilterBar) return;
+  const validFolderIds = new Set(state.folders.map((f) => f.id));
+  if (
+    state.selectedFolderFilter !== "all" &&
+    state.selectedFolderFilter !== "unfiled" &&
+    !validFolderIds.has(state.selectedFolderFilter)
+  ) {
+    state.selectedFolderFilter = "all";
+  }
+
+  els.folderFilterBar.innerHTML = "";
+
+  const addChip = (label, count, filterKey, isActive) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `folder-chip${isActive ? " active" : ""}`;
+    btn.setAttribute("role", "tab");
+    btn.setAttribute("aria-selected", String(isActive));
+    btn.innerHTML = `<span>${escapeHTML(label)}</span><span class="folder-chip-count">${count}</span>`;
+    btn.addEventListener("click", () => {
+      state.selectedFolderFilter = filterKey;
+      renderLibraryList();
+    });
+    els.folderFilterBar.appendChild(btn);
+  };
+
+  addChip("All", getBookCountForFilter("all"), "all", state.selectedFolderFilter === "all");
+
+  for (const folder of state.folders) {
+    addChip(
+      `📁 ${folder.name}`,
+      getBookCountForFilter(folder.id),
+      folder.id,
+      state.selectedFolderFilter === folder.id
+    );
+  }
+
+  const unfiledCount = getBookCountForFilter("unfiled");
+  if (state.folders.length > 0 && unfiledCount > 0) {
+    addChip("Unfiled", unfiledCount, "unfiled", state.selectedFolderFilter === "unfiled");
+  }
+
+  const newBtn = document.createElement("button");
+  newBtn.type = "button";
+  newBtn.className = "folder-chip folder-chip-add";
+  newBtn.textContent = "＋ Folder";
+  newBtn.title = "Create or manage folders";
+  newBtn.addEventListener("click", openFoldersSheet);
+  els.folderFilterBar.appendChild(newBtn);
+}
+
+function openFoldersSheet() {
+  renderFoldersManageList();
+  openSheet(els.foldersSheet);
+  if (els.newFolderNameInput) {
+    els.newFolderNameInput.value = "";
+  }
+}
+
+function renderFoldersManageList() {
+  if (!els.foldersManageList) return;
+  els.foldersManageList.innerHTML = "";
+
+  if (state.folders.length === 0) {
+    els.foldersManageList.innerHTML = `<div class="book-list-empty">No folders yet. Enter a name above to organize your books.</div>`;
+    return;
+  }
+
+  for (const folder of state.folders) {
+    const count = getBookCountForFilter(folder.id);
+    const row = document.createElement("div");
+    row.className = "list-item-row";
+    row.innerHTML = `
+      <div class="list-item-main">
+        <div class="list-item-title">📁 ${escapeHTML(folder.name)}</div>
+        <div class="list-item-sub">${count} book${count === 1 ? "" : "s"}</div>
+      </div>
+      <div class="folder-manage-actions">
+        <button class="icon-btn compact folder-rename-btn" type="button" title="Rename Folder" aria-label="Rename Folder">✎</button>
+        <button class="book-delete-btn folder-delete-btn" type="button" title="Delete Folder" aria-label="Delete Folder">🗑</button>
+      </div>
+    `;
+
+    row.addEventListener("click", (e) => {
+      if (e.target.closest("button")) return;
+      state.selectedFolderFilter = folder.id;
+      renderLibraryList();
+      closeAllSheets();
+    });
+
+    row.querySelector(".folder-rename-btn").addEventListener("click", (e) => {
+      e.stopPropagation();
+      const updated = prompt("Rename folder:", folder.name);
+      if (updated !== null) {
+        renameFolder(folder.id, updated);
+      }
+    });
+
+    row.querySelector(".folder-delete-btn").addEventListener("click", async (e) => {
+      e.stopPropagation();
+      await deleteFolder(folder.id);
+    });
+
+    els.foldersManageList.appendChild(row);
+  }
+}
+
+function openMoveFolderSheet(bookId) {
+  const book = state.books.find((b) => b.id === bookId);
+  if (!book) return;
+  state.movingBookId = bookId;
+  if (els.moveFolderBookTitle) {
+    els.moveFolderBookTitle.textContent = `Choose a folder for "${book.title}"`;
+  }
+  if (els.quickNewFolderInput) {
+    els.quickNewFolderInput.value = "";
+  }
+  renderMoveFolderList(book);
+  openSheet(els.moveFolderSheet);
+}
+
+function renderMoveFolderList(book) {
+  if (!els.moveFolderList) return;
+  els.moveFolderList.innerHTML = "";
+
+  const addOption = (label, folderId, isCurrent) => {
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = `list-item-row${isCurrent ? " active" : ""}`;
+    row.innerHTML = `
+      <div class="list-item-main">
+        <div class="list-item-title">${escapeHTML(label)}</div>
+      </div>
+      <span>${isCurrent ? "✓" : ""}</span>
+    `;
+    row.addEventListener("click", async () => {
+      await moveBookToFolder(book.id, folderId);
+      closeAllSheets();
+    });
+    els.moveFolderList.appendChild(row);
+  };
+
+  addOption("No Folder (Unfiled)", null, !book.folderId);
+  for (const folder of state.folders) {
+    addOption(`📁 ${folder.name}`, folder.id, book.folderId === folder.id);
+  }
+}
 
 async function loadLibrary() {
   state.books = await dbGetAllBooks();
+  const validIds = new Set(state.folders.map((f) => f.id));
+  for (const book of state.books) {
+    if (book.folderId && !validIds.has(book.folderId)) {
+      book.folderId = null;
+    }
+  }
   renderLibraryList();
   if (state.books.length > 0) {
     await selectBook(state.books[0].id);
@@ -369,9 +649,7 @@ async function importFiles(fileList) {
 
       const thumbnailDataUrl = await renderThumbnailDataUrl(pdfDoc);
       const book = {
-        id: (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function")
-          ? crypto.randomUUID()
-          : `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+        id: makeId(),
         title,
         author,
         originalFileName: file.name,
@@ -379,6 +657,7 @@ async function importFiles(fileList) {
         lastPageIndex: 0,
         lastSentenceIndex: 0,
         bookmarks: [],
+        folderId: getActiveFolderIdForImport(),
         thumbnail: thumbnailDataUrl,
         addedAt: Date.now()
       };
@@ -417,24 +696,58 @@ async function renderThumbnailDataUrl(pdfDoc) {
 }
 
 function renderLibraryList() {
+  renderFolderFilterBar();
+
   const query = els.librarySearchInput.value.trim().toLowerCase();
+  const folderScoped =
+    state.selectedFolderFilter === "all"
+      ? state.books
+      : state.selectedFolderFilter === "unfiled"
+        ? state.books.filter((b) => !b.folderId)
+        : state.books.filter((b) => b.folderId === state.selectedFolderFilter);
+
   const filtered = query
-    ? state.books.filter(
-        (b) =>
+    ? folderScoped.filter((b) => {
+        const folderName = getFolderName(b.folderId) || "";
+        return (
           b.title.toLowerCase().includes(query) ||
           (b.author && b.author.toLowerCase().includes(query)) ||
-          b.originalFileName.toLowerCase().includes(query)
-      )
-    : state.books;
+          b.originalFileName.toLowerCase().includes(query) ||
+          folderName.toLowerCase().includes(query)
+        );
+      })
+    : folderScoped;
 
   els.bookList.innerHTML = "";
   if (filtered.length === 0) {
-    els.bookList.innerHTML = `<div style="padding:20px;text-align:center;color:var(--text-secondary);font-size:13px;">No books yet. Tap <strong>+ Upload PDF</strong> above.</div>`;
+    if (state.books.length === 0) {
+      els.bookList.innerHTML = `<div class="book-list-empty"><div>No books yet. Tap <strong>+ Upload PDF</strong> above.</div></div>`;
+    } else {
+      const scopeLabel =
+        state.selectedFolderFilter === "all"
+          ? "your library"
+          : state.selectedFolderFilter === "unfiled"
+            ? "Unfiled"
+            : `"${escapeHTML(getFolderName(state.selectedFolderFilter) || "this folder")}"`;
+      const emptyEl = document.createElement("div");
+      emptyEl.className = "book-list-empty";
+      emptyEl.innerHTML = `
+        <div>No books ${query ? "matching your search " : ""}in ${scopeLabel}.</div>
+        <button type="button" class="ghost-btn show-all-books-btn">Show All Books</button>
+      `;
+      emptyEl.querySelector(".show-all-books-btn").addEventListener("click", () => {
+        state.selectedFolderFilter = "all";
+        els.librarySearchInput.value = "";
+        renderLibraryList();
+      });
+      els.bookList.appendChild(emptyEl);
+    }
     return;
   }
 
   for (const book of filtered) {
     const pct = book.pageCount <= 1 ? 100 : Math.round(((book.lastPageIndex + 1) / book.pageCount) * 100);
+    const folderLabel = state.selectedFolderFilter === "all" ? getFolderName(book.folderId) : null;
     const row = document.createElement("div");
     row.className = `book-row${book.id === state.selectedBookId ? " selected" : ""}`;
     row.innerHTML = `
@@ -444,19 +757,28 @@ function renderLibraryList() {
       <div class="book-meta">
         <div class="book-meta-title">${escapeHTML(book.title)}</div>
         ${book.author ? `<div style="font-size:11px;color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHTML(book.author)}</div>` : ""}
+        ${folderLabel ? `<div class="book-folder-badge">📁 ${escapeHTML(folderLabel)}</div>` : ""}
         <div class="book-progress-track"><div class="book-progress-fill" style="width:${pct}%"></div></div>
         <div class="book-meta-sub">
           <span>Page ${book.lastPageIndex + 1} / ${book.pageCount}</span>
           <span>${book.bookmarks?.length ? `🔖${book.bookmarks.length} · ` : ""}${pct}%</span>
         </div>
       </div>
-      <button class="book-delete-btn" title="Remove Book" aria-label="Remove Book">🗑</button>
+      <div class="book-row-actions">
+        <button class="book-folder-btn${book.folderId ? " assigned" : ""}" type="button" title="Move to Folder" aria-label="Move to Folder">📁</button>
+        <button class="book-delete-btn" type="button" title="Remove Book" aria-label="Remove Book">🗑</button>
+      </div>
     `;
 
     row.addEventListener("click", (e) => {
-      if (e.target.closest(".book-delete-btn")) return;
+      if (e.target.closest(".book-row-actions")) return;
       setSidebarOpen(false);
       selectBook(book.id);
+    });
+
+    row.querySelector(".book-folder-btn").addEventListener("click", (e) => {
+      e.stopPropagation();
+      openMoveFolderSheet(book.id);
     });
 
     row.querySelector(".book-delete-btn").addEventListener("click", async (e) => {
@@ -2625,6 +2947,55 @@ els.refreshVoicesBtn.addEventListener("click", () => {
 els.allLanguagesToggle.addEventListener("change", renderVoiceList);
 els.noveltyVoicesToggle.addEventListener("change", renderVoiceList);
 els.voiceSearchInput.addEventListener("input", renderVoiceList);
+
+// Folder management & move handlers
+if (els.manageFoldersBtn) {
+  els.manageFoldersBtn.addEventListener("click", openFoldersSheet);
+}
+
+function handleCreateFolderSubmit() {
+  if (!els.newFolderNameInput) return;
+  const created = createFolder(els.newFolderNameInput.value);
+  if (created) {
+    els.newFolderNameInput.value = "";
+    renderLibraryList();
+    renderFoldersManageList();
+  }
+}
+
+if (els.createFolderBtn) {
+  els.createFolderBtn.addEventListener("click", handleCreateFolderSubmit);
+}
+if (els.newFolderNameInput) {
+  els.newFolderNameInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      handleCreateFolderSubmit();
+    }
+  });
+}
+
+async function handleQuickCreateAndMove() {
+  if (!els.quickNewFolderInput || !state.movingBookId) return;
+  const created = createFolder(els.quickNewFolderInput.value);
+  if (created) {
+    await moveBookToFolder(state.movingBookId, created.id);
+    els.quickNewFolderInput.value = "";
+    closeAllSheets();
+  }
+}
+
+if (els.quickCreateMoveBtn) {
+  els.quickCreateMoveBtn.addEventListener("click", handleQuickCreateAndMove);
+}
+if (els.quickNewFolderInput) {
+  els.quickNewFolderInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      handleQuickCreateAndMove();
+    }
+  });
+}
 
 // Install guide & sheet close handlers
 els.installGuideBtn.addEventListener("click", () => {
