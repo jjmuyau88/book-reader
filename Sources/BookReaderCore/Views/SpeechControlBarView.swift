@@ -719,7 +719,7 @@ private struct VoicePickerPopoverView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 #else
-                Text("Download free Apple Premium, Enhanced & Siri neural voices in Settings → Accessibility → Read & Speak → Voices, then tap Refresh.")
+                Text("Download free Apple Premium, Enhanced & Siri voices in Settings → Accessibility → Read & Speak (or Spoken Content) → Voices → [Language], tap a voice and tap the download icon, then tap Refresh.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 #endif

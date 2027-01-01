@@ -209,7 +209,9 @@ const els = {
   allLanguagesToggle: document.getElementById("allLanguagesToggle"),
   noveltyVoicesToggle: document.getElementById("noveltyVoicesToggle"),
   voiceSearchInput: document.getElementById("voiceSearchInput"),
+  voiceCountStatus: document.getElementById("voiceCountStatus"),
   voiceList: document.getElementById("voiceList"),
+  voiceTipBox: document.getElementById("voiceTipBox"),
 
   contentsSheet: document.getElementById("contentsSheet"),
   tabContentsBtn: document.getElementById("tabContentsBtn"),
@@ -1539,16 +1541,22 @@ function detectSectionsFromTypography(pageLines) {
 
 function classifyVoice(v) {
   const lowerName = (v.name || "").toLowerCase();
+  const baseName = lowerName.replace(/\s*\([^)]*\).*$/, "").trim();
   const lowerURI = (v.voiceURI || "").toLowerCase();
-  const isNovelty =
-    NOVELTY_VOICE_NAMES.has(lowerName) ||
-    lowerURI.includes("eloquence") ||
-    lowerURI.includes("speech.synthesis.voice.");
 
   const isSiriNatural = lowerURI.includes("siri") && lowerURI.includes("natural");
   const isPremium = lowerName.includes("premium") || lowerURI.includes("premium");
   const isEnhanced = lowerName.includes("enhanced") || lowerURI.includes("enhanced");
   const isSiri = lowerName.includes("siri") || lowerURI.includes("siri");
+
+  const isLegacyMacInTalkNovelty =
+    lowerURI.includes("speech.synthesis.voice.") && baseName !== "alex";
+  const isNovelty =
+    !(isSiriNatural || isPremium || isEnhanced || isSiri) &&
+    (NOVELTY_VOICE_NAMES.has(lowerName) ||
+      NOVELTY_VOICE_NAMES.has(baseName) ||
+      lowerURI.includes("eloquence") ||
+      isLegacyMacInTalkNovelty);
 
   let rank = 2;
   let badge = null;
@@ -1982,6 +1990,16 @@ function renderVoiceList() {
   }
 
   els.voiceList.innerHTML = "";
+  if (els.voiceCountStatus) {
+    if (state.voices.length === 0) {
+      els.voiceCountStatus.textContent =
+        "No voices reported by this browser yet — tap ↻ Refresh or reopen the app.";
+    } else {
+      const scopeLabel = showAll ? "all languages" : "your language";
+      els.voiceCountStatus.textContent =
+        `Showing ${pool.length} of ${state.voices.length} browser voices (${scopeLabel}).`;
+    }
+  }
   if (pool.length === 0) {
     els.voiceList.innerHTML = `<div style="padding:18px;text-align:center;color:var(--text-secondary);font-size:13px;">No matching voices found.</div>`;
     return;
@@ -2294,13 +2312,21 @@ els.speedPillBtn.addEventListener("click", () => {
 els.speedSlider.addEventListener("input", (e) => setRate(parseFloat(e.target.value)));
 
 els.voiceBtn.addEventListener("click", () => {
+  updateVoiceTipUI();
   loadVoices();
   renderVoiceList();
   openSheet(els.voiceSheet);
 });
 els.refreshVoicesBtn.addEventListener("click", () => {
+  if (els.voiceCountStatus) {
+    els.voiceCountStatus.textContent = "Refreshing voices from Safari…";
+  }
   loadVoices();
   renderVoiceList();
+  setTimeout(() => {
+    loadVoices();
+    renderVoiceList();
+  }, 250);
 });
 els.allLanguagesToggle.addEventListener("change", renderVoiceList);
 els.noveltyVoicesToggle.addEventListener("change", renderVoiceList);
@@ -2451,8 +2477,45 @@ function updatePWAStatusUI() {
   }
 }
 
+function updateVoiceTipUI() {
+  if (!els.voiceTipBox) return;
+  const device = detectAppleDevice();
+
+  if (device === "iPhone") {
+    els.voiceTipBox.innerHTML = `
+      <strong>✨ How to download additional voices on iPhone</strong>
+      <ul class="voice-tip-list">
+        <li><strong>Fastest way:</strong> Open <strong>Settings</strong>, pull down to <strong>Search</strong>, type <strong>Voices</strong>, and tap <strong>Voices</strong> under <em>Read &amp; Speak</em> or <em>Spoken Content</em>.</li>
+        <li><strong>Manual path:</strong> <strong>Settings → Accessibility → Read &amp; Speak</strong> <em>(iOS 26+)</em> or <strong>Spoken Content</strong> <em>(iOS 18 &amp; earlier)</em> → <strong>Voices</strong> → tap a language (e.g. <strong>English</strong>) → tap a voice (e.g. <em>Samantha</em>, <em>Daniel</em>, <em>Ava</em>, <em>Zoe</em>) → tap the <strong>↓ download icon</strong> next to <strong>Enhanced</strong> or <strong>Premium</strong>.</li>
+        <li><strong>After downloading:</strong> Force-close Book Reader (swipe up from the bottom &amp; flick it away) and reopen it so Safari reloads its voice list.</li>
+        <li><strong>Why some voices may still be missing:</strong> iOS Safari's Web Speech engine restricts many <strong>Siri</strong> &amp; <strong>Premium</strong> voices to native apps (and <em>Settings → Safari → Advanced → Advanced Tracking and Fingerprinting Protection</em> can limit extra voices). <strong>Enhanced</strong> voices are the most reliable in Safari.</li>
+      </ul>
+    `;
+  } else if (device === "iPad") {
+    els.voiceTipBox.innerHTML = `
+      <strong>✨ How to download additional voices on iPad</strong>
+      <ul class="voice-tip-list">
+        <li><strong>Fastest way:</strong> Open <strong>Settings</strong>, tap <strong>Search</strong> at the top of the left sidebar, type <strong>Voices</strong>, and tap <strong>Voices</strong> under <em>Read &amp; Speak</em> or <em>Spoken Content</em>.</li>
+        <li><strong>Manual path:</strong> In the left sidebar tap <strong>Accessibility</strong>, then on the right under <em>Vision</em> tap <strong>Read &amp; Speak</strong> <em>(iPadOS 26+)</em> or <strong>Spoken Content</strong> <em>(iPadOS 18 &amp; earlier)</em> → <strong>Voices</strong> → tap a language (e.g. <strong>English</strong>) → tap a voice (e.g. <em>Samantha</em>, <em>Daniel</em>, <em>Ava</em>, <em>Zoe</em>) → tap the <strong>↓ download icon</strong> next to <strong>Enhanced</strong> or <strong>Premium</strong>.</li>
+        <li><strong>After downloading:</strong> Force-close Book Reader from the App Switcher and reopen it so Safari reloads its voice list.</li>
+        <li><strong>Why some voices may still be missing:</strong> iPadOS Safari's Web Speech engine restricts many <strong>Siri</strong> &amp; <strong>Premium</strong> voices to native apps (and <em>Settings → Safari → Advanced → Advanced Tracking and Fingerprinting Protection</em> can limit extra voices). <strong>Enhanced</strong> voices are the most reliable in Safari.</li>
+      </ul>
+    `;
+  } else {
+    els.voiceTipBox.innerHTML = `
+      <strong>✨ How to download additional voices</strong>
+      <ul class="voice-tip-list">
+        <li><strong>iPhone &amp; iPad:</strong> Open <strong>Settings</strong> → search for <strong>Voices</strong> (or go to <strong>Accessibility → Read &amp; Speak / Spoken Content → Voices</strong>) → tap a language (e.g. <strong>English</strong>) → tap a voice → tap the <strong>↓ download icon</strong> next to <strong>Enhanced</strong> or <strong>Premium</strong>, then force-close &amp; reopen Book Reader.</li>
+        <li><strong>Mac:</strong> Open <strong>System Settings → Accessibility → Read &amp; Speak (or Spoken Content) → System Voice → Manage Voices</strong>.</li>
+        <li><strong>Safari note:</strong> On iPhone &amp; iPad, Safari limits some <strong>Siri</strong> &amp; <strong>Premium</strong> voices to native apps; <strong>Enhanced</strong> voices are the most reliable in the web app.</li>
+      </ul>
+    `;
+  }
+}
+
 async function initPWA() {
   updatePWAStatusUI();
+  updateVoiceTipUI();
 
   if (navigator.storage && typeof navigator.storage.persist === "function") {
     navigator.storage.persist().catch(() => {});

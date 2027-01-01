@@ -1,4 +1,4 @@
-const CACHE_NAME = "book-reader-pwa-v2";
+const CACHE_NAME = "book-reader-pwa-v3";
 const ASSETS = [
   "./",
   "./index.html",
